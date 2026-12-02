@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+from sklearn.metrics import accuracy_score, f1_score
 from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
                           DataCollatorWithPadding, EarlyStoppingCallback, Trainer, TrainerCallback,
                           TrainingArguments)
@@ -56,6 +57,16 @@ class TrainingConfig:
     patience: int = 3
     deterministic: bool = False
     train_limit: int | None = None  # Only used for quick tests; None means the full training set.
+
+
+def compute_metrics(eval_pred):
+    """Validation metrics reported by the Trainer as eval_f1 and eval_accuracy."""
+    logits, labels = eval_pred
+    predictions = np.argmax(logits, axis=-1)
+    return {
+        "f1": f1_score(labels, predictions, average="weighted", zero_division=0),
+        "accuracy": accuracy_score(labels, predictions),
+    }
 
 
 class PairDataset(torch.utils.data.Dataset):
@@ -122,7 +133,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
         )
         trainer = Trainer(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
-                          data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer)
+                          compute_metrics=compute_metrics, data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer)
         trainer.remove_callback(ProgressCallback)
         trainer.remove_callback(PrinterCallback)
         trainer.add_callback(TrainingProgress())
