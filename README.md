@@ -13,6 +13,27 @@ See all options with `python Main.py --help`.
 python Main.py --model bert-base-uncased --save
 ```
 
+## Directional consistency training
+
+Run these three configurations with the same encoder, batch size, learning rate, and seed to compare standard fine-tuning, paired batching alone, and consistency training.
+
+```bash
+# Standard fine-tuning
+python Main.py --model bert-base-uncased --batch-size 8 --save
+
+# Paired control
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches --save
+
+# Paired batches with a consistency loss
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches --consistency-weight 0.5 --save
+```
+
+`--pair-batches` keeps `(A, B)` and `(B, A)` in the same training batch when they share a source pair ID and their texts are reversed. Use a batch size of at least 2. Unpaired examples still contribute to the classification loss.
+
+`--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses classification loss on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
+
+## Learning-rate tuning
+
 Tune the learning rate for one encoder with Optuna Hyperband. Trials use epochs as their budget and validation loss on `data/val.csv` for pruning and selection. The model is trained again with the selected learning rate and then evaluated on `data/dev.csv`.
 
 ```bash

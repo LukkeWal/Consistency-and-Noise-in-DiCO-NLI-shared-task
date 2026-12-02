@@ -4,10 +4,15 @@ import csv
 from dataclasses import asdict, replace
 import gc
 import json
+import math
+import os
 from pathlib import Path
 import statistics
 
 import numpy as np
+
+# Select the PyTorch backend before importing Transformers through the pipeline modules.
+os.environ.setdefault("USE_TF", "0")
 
 from DataHandler import read_transform_dico
 from EncoderTraining import MODEL_IDS, TrainingConfig, train_encoder
@@ -26,7 +31,7 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
-def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
+def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None):
     """Select the learning rate with the lowest validation loss."""
     import optuna
 
@@ -34,7 +39,7 @@ def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
         learning_rate = trial.suggest_float("learning_rate", 1e-6, 1e-4, log=True)
         trial_config = replace(config, learning_rate=learning_rate)
         model, tokenizer, loss_history, _ = train_encoder(
-            pairs, labels, val_pairs, val_labels, trial_config, trial=trial,
+            pairs, labels, val_pairs, val_labels, trial_config, trial=trial, pair_ids=pair_ids,
         )
         del model, tokenizer
         return min(row["val_loss"] for row in loss_history)
@@ -71,6 +76,9 @@ def main():
     parser.add_argument("--epochs", type=float, default=3)
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation loss improvement (default: 3)")
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--pair-batches", action="store_true", help="Keep reversed training pairs in the same batch")
+    parser.add_argument("--consistency-weight", type=float, default=0.0,
+                        help="Weight of the directional consistency loss (requires --pair-batches)")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--tune-trials", type=int, metavar="N", default=0,
                         help="Tune the learning rate with N Optuna Hyperband trials")
@@ -98,12 +106,19 @@ def main():
             parser.error("--tune-trials requires a positive integer --epochs")
     if args.train_limit is not None and args.train_limit < 1:
         parser.error("--train-limit must be at least 1")
+    if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
+        parser.error("--consistency-weight must be finite and nonnegative")
+    if args.consistency_weight and not args.pair_batches:
+        parser.error("--consistency-weight requires --pair-batches")
+    if args.pair_batches and args.batch_size < 2:
+        parser.error("--pair-batches requires --batch-size of at least 2")
     seed_list = [args.seed + i for i in range(args.num_seeds)]
     project_dir = Path(__file__).resolve().parent
     if args.evaluate_saved is not None:
         if args.save:
             parser.error("--save cannot be used with --evaluate-saved")
-        if args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED or args.train_limit is not None:
+        if (args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED
+                or args.train_limit is not None or args.pair_batches):
             parser.error("Training options cannot be used with --evaluate-saved")
         paths = list((project_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
         if len(paths) != 1 or not paths[0].is_dir():
@@ -115,12 +130,16 @@ def main():
     train_path = project_dir / "data/train.csv"
     if not train_path.is_file():
         parser.error(f"Cleaned training data not found at {train_path}. Run python PreProcessing.py first.")
-    _, pairs, labels = read_transform_dico(train_path)
+    training_data = read_transform_dico(train_path, include_pair_ids=args.pair_batches)
+    _, pairs, labels = training_data[:3]
+    pair_ids = training_data[3] if args.pair_batches else None
     if args.train_limit is not None and args.train_limit < len(labels):
         # Same subset for every seed and every call, so test runs stay comparable.
         keep = np.sort(np.random.default_rng(BASE_SEED).choice(len(labels), args.train_limit, replace=False))
         print(f"Training on {args.train_limit} of {len(labels)} training rows (--train-limit)")
         pairs, labels = pairs[keep], labels[keep]
+        if pair_ids is not None:
+            pair_ids = pair_ids[keep]
     val_path = project_dir / "data/val.csv"
     if not val_path.is_file():
         parser.error(f"Validation data not found at {val_path}. Run python PreProcessing.py first.")
@@ -134,14 +153,17 @@ def main():
                                 gradient_accumulation_steps=args.gradient_accumulation_steps,
                                 weight_decay=args.weight_decay, seed=seed,
                                 precision=args.precision, patience=args.patience,
-                                deterministic=args.deterministic, train_limit=args.train_limit)
+                                deterministic=args.deterministic, train_limit=args.train_limit,
+                                pair_batches=args.pair_batches, consistency_weight=args.consistency_weight)
         trials = []
         if args.tune_trials:
             learning_rate, trials = tune_learning_rate(
-                pairs, labels, val_pairs, val_labels, config, args.tune_trials,
+                pairs, labels, val_pairs, val_labels, config, args.tune_trials, pair_ids=pair_ids,
             )
             config = replace(config, learning_rate=learning_rate)
-        model, tokenizer, loss_history, best_epoch = train_encoder(pairs, labels, val_pairs, val_labels, config)
+        model, tokenizer, loss_history, best_epoch = train_encoder(
+            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids,
+        )
         report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size)
         # All runs from one call share the first run's ID as group_id.
         result_id = append_result(report, asdict(config), loss_history, best_epoch, group_id=group_id)
