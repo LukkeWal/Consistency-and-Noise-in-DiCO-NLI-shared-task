@@ -27,7 +27,7 @@ def print_seed_summary(runs):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
 def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
-    """Select the learning rate with the lowest validation loss."""
+    """Select the learning rate with the highest validation weighted F1."""
     import optuna
 
     def objective(trial):
@@ -37,29 +37,29 @@ def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial,
         )
         del model, tokenizer
-        return min(row["val_loss"] for row in loss_history)
+        return max(row["val_f1"] for row in loss_history)
 
     study = optuna.create_study(
-        direction="minimize",
+        direction="maximize",
         pruner=optuna.pruners.HyperbandPruner(
             min_resource=1, max_resource=int(config.epochs), reduction_factor=3,
         ),
     )
     study.optimize(objective, n_trials=n_trials, gc_after_trial=True)
     learning_rate = study.best_params["learning_rate"]
-    print(f"Selected learning rate {learning_rate:.6g} (validation loss {study.best_value:.4f})")
+    print(f"Selected learning rate {learning_rate:.6g} (validation weighted F1 {study.best_value:.4f})")
     return learning_rate, study.trials
 
 
 def save_trial_losses(path, trials):
-    """Write validation losses for every reported trial epoch."""
+    """Write validation weighted F1 for every reported trial epoch."""
     path.parent.mkdir(exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["trial", "learning_rate", "state", "epoch", "val_loss"])
+        writer.writerow(["trial", "learning_rate", "state", "epoch", "val_f1"])
         for trial in trials:
-            for epoch, val_loss in sorted(trial.intermediate_values.items()):
-                writer.writerow([trial.number, trial.params["learning_rate"], trial.state.name, epoch, val_loss])
+            for epoch, val_f1 in sorted(trial.intermediate_values.items()):
+                writer.writerow([trial.number, trial.params["learning_rate"], trial.state.name, epoch, val_f1])
 
 
 def main():

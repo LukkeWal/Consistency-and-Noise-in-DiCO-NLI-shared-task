@@ -30,13 +30,13 @@ class TrainingProgress(ProgressCallback):
 
 
 class PruningCallback(TrainerCallback):
-    """Report validation loss to Optuna after each epoch."""
+    """Report validation weighted F1 to Optuna after each epoch."""
 
     def __init__(self, trial):
         self.trial = trial
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
-        self.trial.report(metrics["eval_loss"], step=round(state.epoch))
+        self.trial.report(metrics["eval_f1"], step=round(state.epoch))
         if self.trial.should_prune():
             from optuna import TrialPruned
 
@@ -130,7 +130,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             fp16=config.precision == "float16", bf16=config.precision == "bfloat16",
             save_strategy="epoch", save_total_limit=2, report_to="none", logging_strategy="epoch",
             eval_strategy="epoch", per_device_eval_batch_size=config.batch_size,
-            load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
+            load_best_model_at_end=True, metric_for_best_model="eval_f1", greater_is_better=True,
         )
         trainer = Trainer(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
                           compute_metrics=compute_metrics, data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer)
@@ -158,5 +158,5 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             if abs(train_log["epoch"] - eval_log["epoch"]) > 1e-6:
                 raise RuntimeError("Training and validation losses have different epoch values")
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
-                                 "val_loss": eval_log["eval_loss"]})
+                                 "val_loss": eval_log["eval_loss"], "val_f1": eval_log["eval_f1"]})
     return trainer.model, tokenizer, loss_history, best_epoch
