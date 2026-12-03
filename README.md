@@ -34,17 +34,22 @@ python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --c
 
 The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 
-`--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses classification loss on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
+`--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses weighted F1 on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
 
-## Learning-rate tuning
+## Hyperparameter tuning
 
-Tune the learning rate for one encoder with Optuna Hyperband. Trials use epochs as their budget and validation loss on `data/val.csv` for pruning and selection. The model is trained again with the selected learning rate and then evaluated on `data/dev.csv`.
+Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and validation weighted F1 on `data/val.csv` for pruning and selection. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.
 
 ```bash
 python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --save
 ```
-With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the learning rate, trial status, and validation loss per epoch.
-The CSV shares the result ID, model name, and seed of the saved model.
+To tune a model with paired batches and a consistency loss, add the same options to the tuning command:
+
+```bash
+python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --pair-batches mixed --consistency-weight 0.5 --save
+```
+
+Hyperband tunes the four parameters listed above; the consistency weight and batch layout stay fixed for the run. With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the trial parameters, status, and validation weighted F1 per epoch. The CSV shares the result ID, model name, and seed of the saved model.
 
 For a quick test that the pipeline works, train on a small fixed subset of the training data with `--train-limit`
 (the limit is recorded in `results.csv`, so test runs are not mistaken for real ones):
@@ -52,6 +57,8 @@ For a quick test that the pipeline works, train on a small fixed subset of the t
 ```bash
 python Main.py --model bert-base-uncased --train-limit 20 --epochs 1 --num-seeds 2
 ```
+
+The subset is selected by row, so a small limit can separate reverse pairs. A positive consistency weight requires at least one complete reverse pair in the selected subset.
 
 Evaluate a saved model by result ID:
 

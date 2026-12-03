@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from sklearn.metrics import precision_recall_fscore_support
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
                           DataCollatorWithPadding, EarlyStoppingCallback, Trainer, TrainerCallback,
                           TrainingArguments)
@@ -38,7 +38,8 @@ def validation_metrics(prediction):
     precision, recall, f1, support = precision_recall_fscore_support(
         labels, predicted, labels=range(len(LABELS)), zero_division=0,
     )
-    metrics = {"weighted_f1": float(np.average(f1, weights=support))}
+    metrics = {"f1": float(np.average(f1, weights=support)),
+               "accuracy": accuracy_score(labels, predicted)}
     for index, label in enumerate(LABELS):
         metrics[f"{label}_precision"] = float(precision[index])
         metrics[f"{label}_recall"] = float(recall[index])
@@ -54,13 +55,13 @@ class TrainingProgress(ProgressCallback):
 
 
 class PruningCallback(TrainerCallback):
-    """Report validation loss to Optuna after each epoch."""
+    """Report validation weighted F1 to Optuna after each epoch."""
 
     def __init__(self, trial):
         self.trial = trial
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
-        self.trial.report(metrics["eval_loss"], step=round(state.epoch))
+        self.trial.report(metrics["eval_f1"], step=round(state.epoch))
         if self.trial.should_prune():
             from optuna import TrialPruned
 
@@ -71,9 +72,9 @@ class PruningCallback(TrainerCallback):
 class TrainingConfig:
     model: str
     epochs: float = 3
-    batch_size: int = 1
+    batch_size: int = 16
     learning_rate: float = 2e-5
-    max_length: int = 256
+    max_length: int = 128
     gradient_accumulation_steps: int = 1
     weight_decay: float = 0.0
     seed: int = 42
@@ -81,6 +82,7 @@ class TrainingConfig:
     patience: int = 3
     deterministic: bool = False
     train_limit: int | None = None  # Only used for quick tests; None means the full training set.
+    warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
     pair_batches: bool = False
     consistency_weight: float = 0.0
     pair_batch_layout: str = "mixed"
@@ -220,7 +222,14 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     """Return the best model, tokenizer, loss history and best epoch."""
     if config.model not in MODEL_IDS:
         raise ValueError(f"Unknown model {config.model!r}; choose from {', '.join(MODEL_IDS)}")
-    if config.epochs <= 0 or config.batch_size < 1 or config.max_length < 2 or config.gradient_accumulation_steps < 1 or config.learning_rate <= 0 or config.weight_decay < 0:
+    if (config.epochs <= 0 or
+        config.batch_size < 1 or
+        config.max_length < 2 or
+        config.gradient_accumulation_steps < 1 or
+        config.learning_rate <= 0 or
+        config.weight_decay < 0 or
+        not 0 <= config.warmup_ratio < 1
+    ):
         raise ValueError("Invalid training hyperparameters")
     if config.patience < 1:
         raise ValueError("patience must be a positive number of epochs")
@@ -268,11 +277,11 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             per_device_train_batch_size=config.batch_size,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
             learning_rate=config.learning_rate, weight_decay=config.weight_decay,
-            seed=config.seed, data_seed=config.seed, full_determinism=config.deterministic,
+            warmup_ratio=config.warmup_ratio, seed=config.seed, data_seed=config.seed, full_determinism=config.deterministic,
             fp16=config.precision == "float16", bf16=config.precision == "bfloat16",
             save_strategy="epoch", save_total_limit=2, report_to="none", logging_strategy="epoch",
             eval_strategy="epoch", per_device_eval_batch_size=config.batch_size,
-            load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
+            load_best_model_at_end=True, metric_for_best_model="eval_f1", greater_is_better=True,
         )
         trainer_options = dict(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
                                data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
@@ -313,6 +322,6 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
                 for label in LABELS
             }
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
-                                 "val_loss": eval_log["eval_loss"], "val_weighted_f1": eval_log["eval_weighted_f1"],
+                                 "val_loss": eval_log["eval_loss"], "val_f1": eval_log["eval_f1"],
                                  "val_per_label": per_label})
     return trainer.model, tokenizer, loss_history, best_epoch
