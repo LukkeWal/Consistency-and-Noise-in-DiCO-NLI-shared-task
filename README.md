@@ -13,7 +13,7 @@ See all options with `python Main.py --help`.
 python Main.py --model bert-base-uncased --save
 ```
 
-Tune the learning rate for one encoder with Optuna Hyperband. Trials use epochs as their budget and validation weighted F1 on `data/val.csv` for pruning and selection. The model is trained again with the selected learning rate and then evaluated on `data/dev.csv`.
+Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband (`--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio` are then overridden by the tuned values). Trials use epochs as their budget and validation weighted F1 on `data/val.csv` for pruning and selection. The model is trained again with the selected learning rate and then evaluated on `data/dev.csv`.
 
 ```bash
 python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --save

@@ -26,13 +26,21 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
-def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
-    """Select the learning rate with the highest validation weighted F1."""
+TUNED_PARAMS = ("learning_rate", "batch_size", "weight_decay", "warmup_ratio")
+
+
+def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials):
+    """Select learning rate, batch size, weight decay and warmup with the highest validation weighted F1."""
     import optuna
 
     def objective(trial):
-        learning_rate = trial.suggest_float("learning_rate", 1e-6, 1e-4, log=True)
-        trial_config = replace(config, learning_rate=learning_rate)
+        trial_config = replace(
+            config,
+            learning_rate=trial.suggest_float("learning_rate", 1e-6, 1e-4, log=True),
+            batch_size=trial.suggest_categorical("batch_size", [8, 16, 32]),
+            weight_decay=trial.suggest_float("weight_decay", 1e-4, 1e-1, log=True),
+            warmup_ratio=trial.suggest_float("warmup_ratio", 0.0, 0.1),
+        )
         model, tokenizer, loss_history, _ = train_encoder(
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial,
         )
@@ -46,9 +54,9 @@ def tune_learning_rate(pairs, labels, val_pairs, val_labels, config, n_trials):
         ),
     )
     study.optimize(objective, n_trials=n_trials, gc_after_trial=True)
-    learning_rate = study.best_params["learning_rate"]
-    print(f"Selected learning rate {learning_rate:.6g} (validation weighted F1 {study.best_value:.4f})")
-    return learning_rate, study.trials
+    best_params = study.best_params
+    print(f"Selected {best_params} (validation weighted F1 {study.best_value:.4f})")
+    return best_params, study.trials
 
 
 def save_trial_losses(path, trials):
@@ -56,10 +64,11 @@ def save_trial_losses(path, trials):
     path.parent.mkdir(exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["trial", "learning_rate", "state", "epoch", "val_f1"])
+        writer.writerow(["trial", *TUNED_PARAMS, "state", "epoch", "val_f1"])
         for trial in trials:
+            params = [trial.params[name] for name in TUNED_PARAMS]
             for epoch, val_f1 in sorted(trial.intermediate_values.items()):
-                writer.writerow([trial.number, trial.params["learning_rate"], trial.state.name, epoch, val_f1])
+                writer.writerow([trial.number, *params, trial.state.name, epoch, val_f1])
 
 
 def main():
@@ -70,13 +79,15 @@ def main():
     parser.add_argument("--save", action="store_true", help="Save the trained model and tokenizer in saved_models")
     parser.add_argument("--epochs", type=float, default=3)
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation loss improvement (default: 3)")
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--tune-trials", type=int, metavar="N", default=0,
                         help="Tune the learning rate with N Optuna Hyperband trials")
-    parser.add_argument("--max-length", type=int, default=256)
+    parser.add_argument("--max-length", type=int, default=128)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
     parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--warmup-ratio", type=float, default=0.0,
+                        help="Fraction of training steps for linear learning-rate warmup (default: 0)")
     parser.add_argument("--seed", type=int, default=BASE_SEED,
                         help=f"Random seed for reproducibility (default: {BASE_SEED})")
     parser.add_argument("--num-seeds", type=int, default=1, metavar="N",
@@ -134,13 +145,14 @@ def main():
                                 gradient_accumulation_steps=args.gradient_accumulation_steps,
                                 weight_decay=args.weight_decay, seed=seed,
                                 precision=args.precision, patience=args.patience,
-                                deterministic=args.deterministic, train_limit=args.train_limit)
+                                deterministic=args.deterministic, train_limit=args.train_limit,
+                                warmup_ratio=args.warmup_ratio)
         trials = []
         if args.tune_trials:
-            learning_rate, trials = tune_learning_rate(
+            best_params, trials = tune_hyperparameters(
                 pairs, labels, val_pairs, val_labels, config, args.tune_trials,
             )
-            config = replace(config, learning_rate=learning_rate)
+            config = replace(config, **best_params)
         model, tokenizer, loss_history, best_epoch = train_encoder(pairs, labels, val_pairs, val_labels, config)
         report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size)
         # All runs from one call share the first run's ID as group_id.

@@ -47,9 +47,9 @@ class PruningCallback(TrainerCallback):
 class TrainingConfig:
     model: str
     epochs: float = 3
-    batch_size: int = 1
+    batch_size: int = 16
     learning_rate: float = 2e-5
-    max_length: int = 256
+    max_length: int = 128
     gradient_accumulation_steps: int = 1
     weight_decay: float = 0.0
     seed: int = 42
@@ -57,6 +57,7 @@ class TrainingConfig:
     patience: int = 3
     deterministic: bool = False
     train_limit: int | None = None  # Only used for quick tests; None means the full training set.
+    warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
 
 
 def compute_metrics(eval_pred):
@@ -91,7 +92,14 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     """Return the best model, tokenizer, loss history and best epoch."""
     if config.model not in MODEL_IDS:
         raise ValueError(f"Unknown model {config.model!r}; choose from {', '.join(MODEL_IDS)}")
-    if config.epochs <= 0 or config.batch_size < 1 or config.max_length < 2 or config.gradient_accumulation_steps < 1 or config.learning_rate <= 0 or config.weight_decay < 0:
+    if (config.epochs <= 0 or
+        config.batch_size < 1 or
+        config.max_length < 2 or
+        config.gradient_accumulation_steps < 1 or
+        config.learning_rate <= 0 or
+        config.weight_decay < 0 or
+        not 0 <= config.warmup_ratio < 1
+    ):
         raise ValueError("Invalid training hyperparameters")
     if config.patience < 1:
         raise ValueError("patience must be a positive number of epochs")
@@ -126,7 +134,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             per_device_train_batch_size=config.batch_size,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
             learning_rate=config.learning_rate, weight_decay=config.weight_decay,
-            seed=config.seed, data_seed=config.seed, full_determinism=config.deterministic,
+            warmup_ratio=config.warmup_ratio, seed=config.seed, data_seed=config.seed, full_determinism=config.deterministic,
             fp16=config.precision == "float16", bf16=config.precision == "bfloat16",
             save_strategy="epoch", save_total_limit=2, report_to="none", logging_strategy="epoch",
             eval_strategy="epoch", per_device_eval_batch_size=config.batch_size,
