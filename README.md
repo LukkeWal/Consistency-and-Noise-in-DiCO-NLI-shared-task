@@ -22,13 +22,17 @@ Run these three configurations with the same encoder, batch size, learning rate,
 python Main.py --model bert-base-uncased --batch-size 8 --save
 
 # Paired control
-python Main.py --model bert-base-uncased --batch-size 8 --pair-batches --save
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --save
 
 # Paired batches with a consistency loss
-python Main.py --model bert-base-uncased --batch-size 8 --pair-batches --consistency-weight 0.5 --save
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --save
 ```
 
 `--pair-batches` keeps `(A, B)` and `(B, A)` in the same training batch when they share a source pair ID and their texts are reversed. Use a batch size of at least 2. Unpaired examples still contribute to the classification loss.
+
+`--pair-batches mixed` spreads unpaired examples across batches with reverse pairs when space allows. Use `--pair-batches grouped` to reproduce the original layout. Passing `--pair-batches` without a value uses `mixed`. To compare the layouts, leave the consistency weight at zero and use the same seed and training settings.
+
+The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 
 `--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses classification loss on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
 

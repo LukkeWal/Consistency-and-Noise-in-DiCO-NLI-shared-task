@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+from sklearn.metrics import precision_recall_fscore_support
 from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
                           DataCollatorWithPadding, EarlyStoppingCallback, Trainer, TrainerCallback,
                           TrainingArguments)
@@ -26,6 +27,23 @@ REVERSE_LABEL_IDS = [
                  "FORWARD_ENTAILMENT": "BACKWARD_ENTAILMENT"}.get(label, label)]
     for label in LABELS
 ]
+PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
+
+
+def validation_metrics(prediction):
+    """Measure classification performance on the validation predictions."""
+    logits = prediction.predictions
+    labels = prediction.label_ids
+    predicted = logits.argmax(axis=-1)
+    precision, recall, f1, support = precision_recall_fscore_support(
+        labels, predicted, labels=range(len(LABELS)), zero_division=0,
+    )
+    metrics = {"weighted_f1": float(np.average(f1, weights=support))}
+    for index, label in enumerate(LABELS):
+        metrics[f"{label}_precision"] = float(precision[index])
+        metrics[f"{label}_recall"] = float(recall[index])
+        metrics[f"{label}_f1"] = float(f1[index])
+    return metrics
 
 
 class TrainingProgress(ProgressCallback):
@@ -65,6 +83,7 @@ class TrainingConfig:
     train_limit: int | None = None  # Only used for quick tests; None means the full training set.
     pair_batches: bool = False
     consistency_weight: float = 0.0
+    pair_batch_layout: str = "mixed"
 
 
 class PairDataset(torch.utils.data.Dataset):
@@ -107,9 +126,10 @@ def find_reverse_pairs(pairs, pair_ids):
 class ReversePairBatchSampler:
     """Shuffle complete pairs and single examples while keeping partners together."""
 
-    def __init__(self, pairs, singles, batch_size, seed):
+    def __init__(self, pairs, singles, batch_size, seed, layout="mixed"):
         self.pairs, self.singles = pairs, singles
         self.batch_size, self.seed = batch_size, seed
+        self.layout = layout
         self.drop_last = False
         self.epoch = 0
 
@@ -120,6 +140,21 @@ class ReversePairBatchSampler:
         rng = np.random.default_rng(self.seed + self.epoch)
         pairs = [self.pairs[index] for index in rng.permutation(len(self.pairs))]
         singles = [self.singles[index] for index in rng.permutation(len(self.singles))]
+        batches = self.mixed_batches(pairs, singles) if self.layout == "mixed" else self.grouped_batches(pairs, singles)
+        for index in rng.permutation(len(batches)):
+            yield batches[index]
+
+    def mixed_batches(self, pairs, singles):
+        batches = [[] for _ in range(len(self))]
+        for index, pair in enumerate(pairs):
+            batches[index % len(batches)].extend(pair)
+        # Spread single rows across batches before adding a second row to any batch.
+        available = (batch for _ in range(self.batch_size) for batch in batches if len(batch) < self.batch_size)
+        for row, batch in zip(singles, available):
+            batch.append(row)
+        return batches
+
+    def grouped_batches(self, pairs, singles):
         pairs_per_batch = self.batch_size // 2
         batches = []
         for start in range(0, len(pairs), pairs_per_batch):
@@ -129,11 +164,13 @@ class ReversePairBatchSampler:
             del singles[:vacancies]
             batches.append(batch)
         batches.extend(singles[start:start + self.batch_size] for start in range(0, len(singles), self.batch_size))
-        for index in rng.permutation(len(batches)):
-            yield batches[index]
+        return batches
 
     def __len__(self):
         pair_batches = math.ceil(len(self.pairs) / (self.batch_size // 2))
+        if self.layout == "mixed":
+            examples = 2 * len(self.pairs) + len(self.singles)
+            return max(pair_batches, math.ceil(examples / self.batch_size))
         vacancies = pair_batches * self.batch_size - 2 * len(self.pairs)
         return pair_batches + math.ceil(max(0, len(self.singles) - vacancies) / self.batch_size)
 
@@ -200,6 +237,8 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         raise ValueError("Consistency loss requires pair_batches")
     pair_groups = None
     if config.pair_batches:
+        if config.pair_batch_layout not in PAIR_BATCH_LAYOUTS:
+            raise ValueError(f"Unknown pair batch layout: {config.pair_batch_layout}")
         if config.batch_size < 2 or pair_ids is None or len(pair_ids) != len(pairs):
             raise ValueError("Pair-aware batching requires batch size >= 2 and a pair ID for every training row")
         reverse_pairs, singles, pair_groups = find_reverse_pairs(pairs, pair_ids)
@@ -236,9 +275,12 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False,
         )
         trainer_options = dict(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
-                               data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer)
+                               data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
+                               compute_metrics=validation_metrics)
         if config.pair_batches:
-            batch_sampler = ReversePairBatchSampler(reverse_pairs, singles, config.batch_size, config.seed)
+            batch_sampler = ReversePairBatchSampler(
+                reverse_pairs, singles, config.batch_size, config.seed, config.pair_batch_layout,
+            )
             trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
                                          **trainer_options)
         else:
@@ -266,6 +308,11 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         for train_log, eval_log in zip(train_logs, eval_logs):
             if abs(train_log["epoch"] - eval_log["epoch"]) > 1e-6:
                 raise RuntimeError("Training and validation losses have different epoch values")
+            per_label = {
+                label: {metric: eval_log[f"eval_{label}_{metric}"] for metric in ("precision", "recall", "f1")}
+                for label in LABELS
+            }
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
-                                 "val_loss": eval_log["eval_loss"]})
+                                 "val_loss": eval_log["eval_loss"], "val_weighted_f1": eval_log["eval_weighted_f1"],
+                                 "val_per_label": per_label})
     return trainer.model, tokenizer, loss_history, best_epoch

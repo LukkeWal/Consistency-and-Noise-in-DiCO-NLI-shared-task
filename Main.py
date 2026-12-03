@@ -15,7 +15,7 @@ import numpy as np
 os.environ.setdefault("USE_TF", "0")
 
 from DataHandler import read_transform_dico
-from EncoderTraining import MODEL_IDS, TrainingConfig, train_encoder
+from EncoderTraining import MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
 from Evaluator import append_result, evaluate, load_saved_model, print_report
 
 # Run i (counting from 0) uses seed BASE_SEED + i.
@@ -76,7 +76,8 @@ def main():
     parser.add_argument("--epochs", type=float, default=3)
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation loss improvement (default: 3)")
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--pair-batches", action="store_true", help="Keep reversed training pairs in the same batch")
+    parser.add_argument("--pair-batches", dest="pair_batch_layout", nargs="?", const="mixed", choices=PAIR_BATCH_LAYOUTS,
+                        help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
     parser.add_argument("--consistency-weight", type=float, default=0.0,
                         help="Weight of the directional consistency loss (requires --pair-batches)")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -95,6 +96,7 @@ def main():
     parser.add_argument("--train-limit", type=int, metavar="N",
                         help="Train on a fixed random subset of N training rows (for quick tests only)")
     args = parser.parse_args()
+    pair_batches = args.pair_batch_layout is not None
     if args.num_seeds < 1:
         parser.error("--num-seeds must be at least 1")
     if args.tune_trials < 0:
@@ -108,9 +110,9 @@ def main():
         parser.error("--train-limit must be at least 1")
     if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
         parser.error("--consistency-weight must be finite and nonnegative")
-    if args.consistency_weight and not args.pair_batches:
+    if args.consistency_weight and not pair_batches:
         parser.error("--consistency-weight requires --pair-batches")
-    if args.pair_batches and args.batch_size < 2:
+    if pair_batches and args.batch_size < 2:
         parser.error("--pair-batches requires --batch-size of at least 2")
     seed_list = [args.seed + i for i in range(args.num_seeds)]
     project_dir = Path(__file__).resolve().parent
@@ -118,7 +120,7 @@ def main():
         if args.save:
             parser.error("--save cannot be used with --evaluate-saved")
         if (args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED
-                or args.train_limit is not None or args.pair_batches):
+                or args.train_limit is not None or pair_batches):
             parser.error("Training options cannot be used with --evaluate-saved")
         paths = list((project_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
         if len(paths) != 1 or not paths[0].is_dir():
@@ -130,9 +132,9 @@ def main():
     train_path = project_dir / "data/train.csv"
     if not train_path.is_file():
         parser.error(f"Cleaned training data not found at {train_path}. Run python PreProcessing.py first.")
-    training_data = read_transform_dico(train_path, include_pair_ids=args.pair_batches)
+    training_data = read_transform_dico(train_path, include_pair_ids=pair_batches)
     _, pairs, labels = training_data[:3]
-    pair_ids = training_data[3] if args.pair_batches else None
+    pair_ids = training_data[3] if pair_batches else None
     if args.train_limit is not None and args.train_limit < len(labels):
         # Same subset for every seed and every call, so test runs stay comparable.
         keep = np.sort(np.random.default_rng(BASE_SEED).choice(len(labels), args.train_limit, replace=False))
@@ -154,7 +156,8 @@ def main():
                                 weight_decay=args.weight_decay, seed=seed,
                                 precision=args.precision, patience=args.patience,
                                 deterministic=args.deterministic, train_limit=args.train_limit,
-                                pair_batches=args.pair_batches, consistency_weight=args.consistency_weight)
+                                pair_batches=pair_batches, consistency_weight=args.consistency_weight,
+                                pair_batch_layout=args.pair_batch_layout or "mixed")
         trials = []
         if args.tune_trials:
             learning_rate, trials = tune_learning_rate(
@@ -164,6 +167,10 @@ def main():
         model, tokenizer, loss_history, best_epoch = train_encoder(
             pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids,
         )
+        best_validation = next(row for row in loss_history if row["epoch"] == best_epoch)
+        negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
+        print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_weighted_f1']:.4f} | "
+              f"NEGATIVE_OTHER precision {negative['precision']:.4f}, recall {negative['recall']:.4f}, F1 {negative['f1']:.4f}")
         report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size)
         # All runs from one call share the first run's ID as group_id.
         result_id = append_result(report, asdict(config), loss_history, best_epoch, group_id=group_id)
