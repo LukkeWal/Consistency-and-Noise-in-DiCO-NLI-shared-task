@@ -1,6 +1,7 @@
 """Train supported encoder models for DiCo-NLI classification."""
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from functools import partial
 import math
 from tempfile import TemporaryDirectory
 
@@ -30,8 +31,22 @@ REVERSE_LABEL_IDS = [
 PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
 
 
-def validation_metrics(prediction):
-    """Measure classification performance on the validation predictions."""
+def pair_jsd(logits, positions):
+    """Jensen-Shannon divergence for each (row, reversed row) pair in `positions`."""
+    log_probs = logits.float().log_softmax(dim=-1)
+    first = log_probs[positions[:, 0]]
+    reversed_second = log_probs[positions[:, 1]][:, REVERSE_LABEL_IDS]
+    midpoint = torch.logaddexp(first, reversed_second) - math.log(2)
+    return (first.exp() * (first - midpoint)
+            + reversed_second.exp() * (reversed_second - midpoint)).sum(dim=-1) / 2
+
+
+def validation_metrics(prediction, pair_positions=()):
+    """Measure classification performance on the validation predictions.
+
+    `pair_positions` lists the reverse pairs in the validation data. Their mean JSD is
+    reported for analysis; it is not part of the validation loss.
+    """
     logits = prediction.predictions
     labels = prediction.label_ids
     predicted = logits.argmax(axis=-1)
@@ -44,6 +59,8 @@ def validation_metrics(prediction):
         metrics[f"{label}_precision"] = float(precision[index])
         metrics[f"{label}_recall"] = float(recall[index])
         metrics[f"{label}_f1"] = float(f1[index])
+    if len(pair_positions):
+        metrics["jsd"] = float(pair_jsd(torch.as_tensor(logits), torch.as_tensor(pair_positions)).mean())
     return metrics
 
 
@@ -55,12 +72,16 @@ class TrainingProgress(ProgressCallback):
 
 
 class PruningCallback(TrainerCallback):
-    """Report validation loss to Optuna after each epoch."""
+    """Report validation loss to Optuna after each epoch and keep the validation JSD."""
 
     def __init__(self, trial):
         self.trial = trial
+        self.val_jsd = {}
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
+        if "eval_jsd" in metrics:
+            self.val_jsd[round(state.epoch)] = metrics["eval_jsd"]
+            self.trial.set_user_attr("val_jsd", dict(self.val_jsd))
         self.trial.report(metrics["eval_loss"], step=round(state.epoch))
         if self.trial.should_prune():
             from optuna import TrialPruned
@@ -183,6 +204,22 @@ class ConsistencyTrainer(Trainer):
         self.batch_sampler = batch_sampler
         self.consistency_weight = consistency_weight
         self.model_accepts_loss_kwargs = False
+        self.reset_loss_totals()
+
+    def reset_loss_totals(self):
+        """Clear the training totals collected since the last log."""
+        self.batch_count = self.pair_count = 0
+        self.ce_total = self.jsd_total = self.weighted_jsd_total = 0.0
+
+    def log(self, logs, *args, **kwargs):
+        # The Trainer only knows the total loss; add its two parts to the same log entry.
+        if "loss" in logs and self.batch_count:
+            logs = {**logs, "ce": float(self.ce_total) / self.batch_count,
+                    "weighted_jsd": float(self.weighted_jsd_total) / self.batch_count}
+            if self.pair_count:
+                logs["jsd"] = float(self.jsd_total) / self.pair_count
+            self.reset_loss_totals()
+        super().log(logs, *args, **kwargs)
 
     def get_train_dataloader(self):
         return self.accelerator.prepare(torch.utils.data.DataLoader(
@@ -206,20 +243,32 @@ class ConsistencyTrainer(Trainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
-        loss, outputs = super().compute_loss(model, inputs, return_outputs=True)
-        if positions is not None and positions.numel() and self.consistency_weight:
-            log_probs = outputs.logits.float().log_softmax(dim=-1)
-            first = log_probs[positions[:, 0]]
-            reversed_second = log_probs[positions[:, 1]][:, REVERSE_LABEL_IDS]
-            midpoint = torch.logaddexp(first, reversed_second) - math.log(2)
-            divergence = (first.exp() * (first - midpoint)
-                          + reversed_second.exp() * (reversed_second - midpoint)).sum(dim=-1)
-            loss = loss + self.consistency_weight * divergence.mean() / 2
+        cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
+        loss, weighted_jsd, divergence = cross_entropy, 0.0, None
+        if positions is not None and positions.numel():
+            # Measured at weight 0 too, but only a positive weight adds it to the loss.
+            divergence = pair_jsd(outputs.logits, positions)
+            if self.consistency_weight:
+                weighted_jsd = self.consistency_weight * divergence.mean()
+                loss = cross_entropy + weighted_jsd
+                weighted_jsd = weighted_jsd.detach()
+        if model.training:
+            self.batch_count += 1
+            self.ce_total += cross_entropy.detach()
+            self.weighted_jsd_total += weighted_jsd
+            if divergence is not None:
+                self.pair_count += len(divergence)
+                self.jsd_total += divergence.detach().sum()
+        # The Trainer expects the loss alone (or with the outputs); JSD is reported through log().
         return (loss, outputs) if return_outputs else loss
 
 
-def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, *, trial=None, pair_ids=None):
-    """Return the best model, tokenizer, loss history and best epoch."""
+def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, *, trial=None, pair_ids=None,
+                  val_pair_ids=None):
+    """Return the best model, tokenizer, loss history and best epoch.
+
+    With `val_pair_ids`, the loss history also holds the JSD of the validation reverse pairs.
+    """
     if config.model not in MODEL_IDS:
         raise ValueError(f"Unknown model {config.model!r}; choose from {', '.join(MODEL_IDS)}")
     if (config.epochs <= 0 or
@@ -270,6 +319,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     model.config.pad_token_id = tokenizer.pad_token_id
     dataset = PairDataset(pairs, labels, tokenizer, config.max_length, pair_groups)
     val_dataset = PairDataset(val_pairs, val_labels, tokenizer, config.max_length)
+    val_reverse_pairs = [] if val_pair_ids is None else find_reverse_pairs(val_pairs, val_pair_ids)[0]
     # Checkpoints are temporary; the best weights are loaded before cleanup.
     with TemporaryDirectory(prefix="dico_training_") as temporary_dir:
         arguments = TrainingArguments(
@@ -285,7 +335,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         )
         trainer_options = dict(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
                                data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
-                               compute_metrics=validation_metrics)
+                               compute_metrics=partial(validation_metrics, pair_positions=val_reverse_pairs))
         if config.pair_batches:
             batch_sampler = ReversePairBatchSampler(
                 reverse_pairs, singles, config.batch_size, config.seed, config.pair_batch_layout,
@@ -321,7 +371,12 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
                 label: {metric: eval_log[f"eval_{label}_{metric}"] for metric in ("precision", "recall", "f1")}
                 for label in LABELS
             }
+            # train_loss = train_ce + train_weighted_jsd. Without pair batches the loss is only
+            # cross-entropy and no training JSD is measured. val_loss is always only cross-entropy.
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
-                                 "val_loss": eval_log["eval_loss"], "val_f1": eval_log["eval_f1"],
-                                 "val_per_label": per_label})
+                                 "train_ce": train_log.get("ce", train_log["loss"]),
+                                 "train_jsd": train_log.get("jsd"),
+                                 "train_weighted_jsd": train_log.get("weighted_jsd", 0.0),
+                                 "val_loss": eval_log["eval_loss"], "val_jsd": eval_log.get("eval_jsd"),
+                                 "val_f1": eval_log["eval_f1"], "val_per_label": per_label})
     return trainer.model, tokenizer, loss_history, best_epoch

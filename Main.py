@@ -31,10 +31,21 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
+def print_loss_history(loss_history, weight):
+    """Print loss next to JSD per epoch, to help choose the consistency weight by hand."""
+    columns = ("train_loss", "train_ce", "train_jsd", "train_weighted_jsd", "val_loss", "val_jsd")
+    print(f"\nLoss and JSD per epoch (consistency weight {weight:g}; train_loss = train_ce + train_weighted_jsd)")
+    print(f"{'epoch':>5} " + " ".join(f"{name:>18}" for name in columns))
+    for row in loss_history:
+        values = ("-" if row[name] is None else f"{row[name]:.4f}" for name in columns)
+        print(f"{row['epoch']:>5g} " + " ".join(f"{value:>18}" for value in values))
+
+
 TUNED_PARAMS = ("learning_rate", "batch_size", "weight_decay", "warmup_ratio")
 
 
-def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None):
+def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None,
+                         val_pair_ids=None):
     """Select hyperparameters with the lowest validation loss."""
     import optuna
 
@@ -48,6 +59,7 @@ def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials,
         )
         model, tokenizer, loss_history, _ = train_encoder(
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial, pair_ids=pair_ids,
+            val_pair_ids=val_pair_ids,
         )
         del model, tokenizer
         return min(row["val_loss"] for row in loss_history)
@@ -60,20 +72,25 @@ def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials,
     )
     study.optimize(objective, n_trials=n_trials, gc_after_trial=True)
     best_params = study.best_params
-    print(f"Selected {best_params} (validation loss {study.best_value:.4f})")
+    best = study.best_trial
+    best_step = min(best.intermediate_values, key=best.intermediate_values.get)
+    jsd = best.user_attrs.get("val_jsd", {}).get(best_step)
+    jsd_text = "" if jsd is None else f", validation JSD {jsd:.4f}"
+    print(f"Selected {best_params} (validation loss {study.best_value:.4f}{jsd_text})")
     return best_params, study.trials
 
 
 def save_trial_losses(path, trials):
-    """Write validation loss for every reported trial epoch."""
+    """Write validation loss and JSD for every reported trial epoch."""
     path.parent.mkdir(exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["trial", *TUNED_PARAMS, "state", "epoch", "val_loss"])
+        writer.writerow(["trial", *TUNED_PARAMS, "state", "epoch", "val_loss", "val_jsd"])
         for trial in trials:
             params = [trial.params[name] for name in TUNED_PARAMS]
+            val_jsd = trial.user_attrs.get("val_jsd", {})
             for epoch, val_loss in sorted(trial.intermediate_values.items()):
-                writer.writerow([trial.number, *params, trial.state.name, epoch, val_loss])
+                writer.writerow([trial.number, *params, trial.state.name, epoch, val_loss, val_jsd.get(epoch, "")])
 
 
 def main():
@@ -156,7 +173,7 @@ def main():
     val_path = project_dir / "data/val.csv"
     if not val_path.is_file():
         parser.error(f"Validation data not found at {val_path}. Run python PreProcessing.py first.")
-    _, val_pairs, val_labels = read_transform_dico(val_path)
+    _, val_pairs, val_labels, val_pair_ids = read_transform_dico(val_path, include_pair_ids=True)
     group_id, runs = None, []
     for index, seed in enumerate(seed_list, start=1):
         if len(seed_list) > 1:
@@ -174,11 +191,13 @@ def main():
         if args.tune_trials:
             best_params, trials = tune_hyperparameters(
                 pairs, labels, val_pairs, val_labels, config, args.tune_trials, pair_ids=pair_ids,
+                val_pair_ids=val_pair_ids,
             )
             config = replace(config, **best_params)
         model, tokenizer, loss_history, best_epoch = train_encoder(
-            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids,
+            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids,
         )
+        print_loss_history(loss_history, args.consistency_weight)
         best_validation = next(row for row in loss_history if row["epoch"] == best_epoch)
         negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
         print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_f1']:.4f} | "
