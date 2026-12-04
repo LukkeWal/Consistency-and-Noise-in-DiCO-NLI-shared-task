@@ -55,13 +55,13 @@ class TrainingProgress(ProgressCallback):
 
 
 class PruningCallback(TrainerCallback):
-    """Report validation weighted F1 to Optuna after each epoch."""
+    """Report validation loss to Optuna after each epoch."""
 
     def __init__(self, trial):
         self.trial = trial
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
-        self.trial.report(metrics["eval_f1"], step=round(state.epoch))
+        self.trial.report(metrics["eval_loss"], step=round(state.epoch))
         if self.trial.should_prune():
             from optuna import TrialPruned
 

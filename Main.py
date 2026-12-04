@@ -35,7 +35,7 @@ TUNED_PARAMS = ("learning_rate", "batch_size", "weight_decay", "warmup_ratio")
 
 
 def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None):
-    """Select hyperparameters with the highest validation weighted F1."""
+    """Select hyperparameters with the lowest validation loss."""
     import optuna
 
     def objective(trial):
@@ -50,30 +50,30 @@ def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials,
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial, pair_ids=pair_ids,
         )
         del model, tokenizer
-        return max(row["val_f1"] for row in loss_history)
+        return min(row["val_loss"] for row in loss_history)
 
     study = optuna.create_study(
-        direction="maximize",
+        direction="minimize",
         pruner=optuna.pruners.HyperbandPruner(
             min_resource=1, max_resource=int(config.epochs), reduction_factor=3,
         ),
     )
     study.optimize(objective, n_trials=n_trials, gc_after_trial=True)
     best_params = study.best_params
-    print(f"Selected {best_params} (validation weighted F1 {study.best_value:.4f})")
+    print(f"Selected {best_params} (validation loss {study.best_value:.4f})")
     return best_params, study.trials
 
 
 def save_trial_losses(path, trials):
-    """Write validation weighted F1 for every reported trial epoch."""
+    """Write validation loss for every reported trial epoch."""
     path.parent.mkdir(exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["trial", *TUNED_PARAMS, "state", "epoch", "val_f1"])
+        writer.writerow(["trial", *TUNED_PARAMS, "state", "epoch", "val_loss"])
         for trial in trials:
             params = [trial.params[name] for name in TUNED_PARAMS]
-            for epoch, val_f1 in sorted(trial.intermediate_values.items()):
-                writer.writerow([trial.number, *params, trial.state.name, epoch, val_f1])
+            for epoch, val_loss in sorted(trial.intermediate_values.items()):
+                writer.writerow([trial.number, *params, trial.state.name, epoch, val_loss])
 
 
 def main():
@@ -201,7 +201,7 @@ def main():
             if trials:
                 saved_log_path = project_dir / "tuning_runs" / f"{target.name}.csv"
                 save_trial_losses(saved_log_path, trials)
-                print(f"Saved trial validation F1 scores to {saved_log_path}")
+                print(f"Saved trial validation losses to {saved_log_path}")
         # Free GPU memory before the next seed loads a fresh model.
         del model, tokenizer
         gc.collect()

@@ -38,7 +38,7 @@ The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall
 
 ## Hyperparameter tuning
 
-Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and validation weighted F1 on `data/val.csv` for pruning and selection. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.
+Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and validation loss on `data/val.csv` for pruning and selection; within each training run, checkpoint selection and early stopping use validation weighted F1. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.
 
 ```bash
 python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --save
