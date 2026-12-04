@@ -34,6 +34,8 @@ python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --c
 
 The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 
+Each run prints loss and Jensen-Shannon divergence (JSD) per epoch and stores them in `loss_history`: `train_loss` is `train_ce` (cross-entropy) plus `train_weighted_jsd` (weight × JSD), `train_jsd` is the unweighted JSD per reverse pair, and `val_jsd` is the unweighted JSD of the validation reverse pairs. `val_loss` is cross-entropy only. Training JSD is only measured with `--pair-batches` (also at weight 0). The JSD values are for analysis, for example to choose the weight by hand.
+
 `--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses weighted F1 on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
 
 ## Hyperparameter tuning
@@ -49,7 +51,7 @@ To tune a model with paired batches and a consistency loss, add the same options
 python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --pair-batches mixed --consistency-weight 0.5 --save
 ```
 
-Hyperband tunes the four parameters listed above; the consistency weight and batch layout stay fixed for the run. With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the trial parameters, status, and validation weighted F1 per epoch. The CSV shares the result ID, model name, and seed of the saved model.
+Hyperband tunes the four parameters listed above; the consistency weight and batch layout stay fixed for the run. With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the trial parameters, status, and validation loss and JSD per epoch. The CSV shares the result ID, model name, and seed of the saved model.
 
 For a quick test that the pipeline works, train on a small fixed subset of the training data with `--train-limit`
 (the limit is recorded in `results.csv`, so test runs are not mistaken for real ones):
@@ -72,6 +74,7 @@ Training results, settings, and metrics are saved in `results.csv`. Create plots
 
 ```bash
 python Visualization.py 1 loss
+python Visualization.py 1 loss-jsd
 python Visualization.py 1 confusion-matrix
 ```
 

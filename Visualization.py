@@ -23,9 +23,40 @@ def read_result(result_id):
     return rows[0]
 
 
+def plot_loss_jsd(data, result_id, weight):
+    """Compare cross-entropy with JSD, as measured and as added to the loss."""
+    if "val_jsd" not in data[0]:
+        raise ValueError(f"Result {result_id} was recorded before JSD was logged")
+    epochs = [entry["epoch"] for entry in data]
+    fig, (parts, raw, share) = plt.subplots(3, 1, figsize=(8, 11), sharex=True)
+
+    def line(ax, key, label, **style):
+        values = [entry.get(key) for entry in data]
+        if any(value is not None for value in values):
+            ax.plot(epochs, values, marker="o", label=label, **style)
+
+    line(parts, "train_loss", "Training loss (total)")
+    line(parts, "train_ce", "Training cross-entropy", linestyle="--")
+    line(parts, "train_weighted_jsd", "Training weight × JSD")
+    parts.set(ylabel="Loss", title=f"Loss and JSD — result {result_id}, consistency weight {weight:g}")
+    line(raw, "train_jsd", "Training JSD")
+    line(raw, "val_jsd", "Validation JSD")
+    raw.set(ylabel="JSD (unweighted)")
+    ratios = [entry["train_weighted_jsd"] / entry["train_ce"] * 100 for entry in data]
+    share.plot(epochs, ratios, marker="o", label="Weight × JSD as % of cross-entropy (training)")
+    share.set(xlabel="Epoch", ylabel="%")
+    share.set_xticks(epochs)
+    for ax in (parts, raw, share):
+        ax.grid(True, alpha=0.3)
+        ax.set_ylim(bottom=0)
+        if ax.lines:
+            ax.legend()
+    return fig
+
+
 def create_plot(result_id, plot):
     row = read_result(result_id)
-    field = "loss_history" if plot == "loss" else "confusion_matrix"
+    field = "confusion_matrix" if plot == "confusion-matrix" else "loss_history"
     if not row.get(field):
         raise ValueError(f"Result {result_id} has no {field} data")
     data = json.loads(row[field])
@@ -41,6 +72,8 @@ def create_plot(result_id, plot):
         ax.set_xticks(epochs)
         ax.grid(True, alpha=0.3)
         ax.legend()
+    elif plot == "loss-jsd":
+        fig = plot_loss_jsd(data, result_id, float(row.get("consistency_weight") or 0))
     else:
         matrix = [[data[actual][predicted] for predicted in LABELS] for actual in LABELS]
         fig, ax = plt.subplots(figsize=(9, 7))
@@ -66,7 +99,7 @@ def create_plot(result_id, plot):
 def main():
     parser = argparse.ArgumentParser(description="Plot a training result from results.csv")
     parser.add_argument("id", type=int, help="Incremental result ID")
-    parser.add_argument("plot", choices=("loss", "confusion-matrix"), help="Plot to generate")
+    parser.add_argument("plot", choices=("loss", "loss-jsd", "confusion-matrix"), help="Plot to generate")
     args = parser.parse_args()
     if args.id < 1:
         parser.error("Result ID must be positive")
