@@ -9,6 +9,7 @@ import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from DataHandler import LABELS, read_transform_dico
+from EncoderTraining import decomposed_log_probs, decomposed_predictions
 from SemEval_source.evaluation_functions.io import read_reference_file
 from SemEval_source.evaluation_functions.metrics import compute_evaluation
 from SemEval_source.evaluation_functions.schemas import PredictionRecord
@@ -30,7 +31,7 @@ def load_saved_model(path):
     return model, tokenizer, settings
 
 
-def evaluate(model, tokenizer, *, max_length, batch_size):
+def evaluate(model, tokenizer, *, max_length, batch_size, decompose=False):
     if not DEV.is_file():
         raise FileNotFoundError(f"Cleaned development data not found at {DEV}. Run python PreProcessing.py first.")
     if not REFERENCE.is_file():
@@ -51,7 +52,8 @@ def evaluate(model, tokenizer, *, max_length, batch_size):
         gold[instance_id] = replace(row, reverse_pair_id=None) if row.reverse_pair_id not in ids_set else row
     gold = validate_reference_records(list(gold.values()))
     model_labels = model.config.id2label
-    if {int(k): v for k, v in model_labels.items()} != dict(enumerate(LABELS)):
+    expected_labels = {0: "NO", 1: "YES"} if decompose else dict(enumerate(LABELS))
+    if {int(k): v for k, v in model_labels.items()} != expected_labels:
         raise ValueError("Model label mapping does not match DataHandler labels")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
@@ -63,7 +65,15 @@ def evaluate(model, tokenizer, *, max_length, batch_size):
             inputs = tokenizer(batch[:, 0].tolist(), batch[:, 1].tolist(), padding=True,
                                truncation=True, max_length=max_length, return_tensors="pt")
             outputs = model(**{key: value.to(device) for key, value in inputs.items()})
-            predicted.extend(outputs.logits.argmax(dim=-1).cpu().tolist())
+            if decompose:
+                reversed_inputs = tokenizer(batch[:, 1].tolist(), batch[:, 0].tolist(), padding=True,
+                                            truncation=True, max_length=max_length, return_tensors="pt")
+                reversed_outputs = model(**{key: value.to(device) for key, value in reversed_inputs.items()})
+                logits = decomposed_log_probs(reversed_outputs.logits, outputs.logits)
+            else:
+                logits = outputs.logits
+            decisions = decomposed_predictions(logits) if decompose else logits.argmax(dim=-1)
+            predicted.extend(decisions.cpu().tolist())
     records = [PredictionRecord(instance_id=str(i), label=LABELS[int(label)]) for i, label in zip(ids, predicted)]
     predictions = validate_prediction_records(records, gold)
     return compute_evaluation(gold, predictions)
@@ -78,7 +88,7 @@ def print_report(report):
 
 # Columns added after the first results were recorded; older rows keep these blank.
 LATER_COLUMNS = {"patience", "best_epoch", "deterministic", "group_id", "train_limit",
-                 "warmup_ratio", "pair_batches", "consistency_weight", "pair_batch_layout"}
+                 "warmup_ratio", "pair_batches", "consistency_weight", "consistency_mode", "pair_batch_layout", "decompose"}
 
 
 def append_result(report, settings, loss_history, best_epoch, path=RESULTS, group_id=None):

@@ -23,34 +23,21 @@ def read_result(result_id):
     return rows[0]
 
 
-def plot_loss_jsd(data, result_id, weight):
-    """Compare cross-entropy with JSD, as measured and as added to the loss."""
-    if "val_jsd" not in data[0]:
-        raise ValueError(f"Result {result_id} was recorded before JSD was logged")
+def plot_loss_jsd(data, result_id, weight, mode="cumulative"):
+    """Plot the training loss contributions alongside total training and validation loss."""
     epochs = [entry["epoch"] for entry in data]
-    fig, (parts, raw, share) = plt.subplots(3, 1, figsize=(8, 11), sharex=True)
-
-    def line(ax, key, label, **style):
-        values = [entry.get(key) for entry in data]
-        if any(value is not None for value in values):
-            ax.plot(epochs, values, marker="o", label=label, **style)
-
-    line(parts, "train_loss", "Training loss (total)")
-    line(parts, "train_ce", "Training cross-entropy", linestyle="--")
-    line(parts, "train_weighted_jsd", "Training weight × JSD")
-    parts.set(ylabel="Loss", title=f"Loss and JSD — result {result_id}, consistency weight {weight:g}")
-    line(raw, "train_jsd", "Training JSD")
-    line(raw, "val_jsd", "Validation JSD")
-    raw.set(ylabel="JSD (unweighted)")
-    ratios = [entry["train_weighted_jsd"] / entry["train_ce"] * 100 for entry in data]
-    share.plot(epochs, ratios, marker="o", label="Weight × JSD as % of cross-entropy (training)")
-    share.set(xlabel="Epoch", ylabel="%")
-    share.set_xticks(epochs)
-    for ax in (parts, raw, share):
-        ax.grid(True, alpha=0.3)
-        ax.set_ylim(bottom=0)
-        if ax.lines:
-            ax.legend()
+    ce_factor = 1 - weight if mode == "percentage" else 1
+    weighted_ce = [entry.get("train_weighted_ce", entry["train_ce"] * ce_factor) for entry in data]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(epochs, [entry["train_weighted_jsd"] for entry in data], marker="o", label="Weighted JSD")
+    ax.plot(epochs, weighted_ce, marker="o", label="Weighted cross-entropy")
+    ax.plot(epochs, [entry["train_loss"] for entry in data], marker="o", label="Total training loss")
+    ax.plot(epochs, [entry["val_loss"] for entry in data], marker="o", label="Total validation loss")
+    ax.set(xlabel="Epoch", ylabel="Loss", title=f"Loss components ? result {result_id} ({mode}, weight {weight:g})")
+    ax.set_xticks(epochs)
+    ax.set_ylim(bottom=0)
+    ax.grid(True, alpha=0.3)
+    ax.legend()
     return fig
 
 
@@ -73,7 +60,8 @@ def create_plot(result_id, plot):
         ax.grid(True, alpha=0.3)
         ax.legend()
     elif plot == "loss-jsd":
-        fig = plot_loss_jsd(data, result_id, float(row.get("consistency_weight") or 0))
+        fig = plot_loss_jsd(data, result_id, float(row.get("consistency_weight") or 0),
+                            row.get("consistency_mode") or "cumulative")
     else:
         matrix = [[data[actual][predicted] for predicted in LABELS] for actual in LABELS]
         fig, ax = plt.subplots(figsize=(9, 7))

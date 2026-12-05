@@ -13,6 +13,7 @@ from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
                           TrainingArguments)
 from transformers.trainer_callback import PrinterCallback, ProgressCallback
 from transformers.trainer_utils import enable_full_determinism, set_seed
+from transformers.modeling_outputs import SequenceClassifierOutput
 
 from DataHandler import LABELS, LABEL_TO_ID
 
@@ -41,7 +42,7 @@ def pair_jsd(logits, positions):
             + reversed_second.exp() * (reversed_second - midpoint)).sum(dim=-1) / 2
 
 
-def validation_metrics(prediction, pair_positions=()):
+def validation_metrics(prediction, pair_positions=(), decompose=False):
     """Measure classification performance on the validation predictions.
 
     `pair_positions` lists the reverse pairs in the validation data. Their mean JSD is
@@ -49,7 +50,7 @@ def validation_metrics(prediction, pair_positions=()):
     """
     logits = prediction.predictions
     labels = prediction.label_ids
-    predicted = logits.argmax(axis=-1)
+    predicted = decomposed_predictions(torch.as_tensor(logits)).numpy() if decompose else logits.argmax(axis=-1)
     precision, recall, f1, support = precision_recall_fscore_support(
         labels, predicted, labels=range(len(LABELS)), zero_division=0,
     )
@@ -106,7 +107,9 @@ class TrainingConfig:
     warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
     pair_batches: bool = False
     consistency_weight: float = 0.0
+    consistency_mode: str = "cumulative"
     pair_batch_layout: str = "mixed"
+    decompose: bool = False
 
 
 class PairDataset(torch.utils.data.Dataset):
@@ -128,6 +131,61 @@ class PairDataset(torch.utils.data.Dataset):
         if self.pair_groups is not None:
             tokens["pair_group"] = self.pair_groups[index]
         return tokens
+
+
+# For an ordered pair (A, B), the first question asks whether A follows from B.
+BINARY_TARGETS = ((1, 0), (1, 1), (0, 1), (0, 0))
+
+
+def decomposed_log_probs(first_logits, second_logits):
+    """Four-label log probabilities from the two directional binary classifiers."""
+    first = first_logits.float().log_softmax(dim=-1)
+    second = second_logits.float().log_softmax(dim=-1)
+    return torch.stack([first[:, a] + second[:, b] for a, b in BINARY_TARGETS], dim=-1)
+
+
+def decomposed_predictions(logits):
+    """Apply the same no-on-tie decision to both binary questions."""
+    probs = logits.exp()
+    first_yes = (probs[:, 0] + probs[:, 1]) > (probs[:, 2] + probs[:, 3])
+    second_yes = (probs[:, 1] + probs[:, 2]) > (probs[:, 0] + probs[:, 3])
+    return torch.where(first_yes, torch.where(second_yes, 1, 0),
+                       torch.where(second_yes, 2, 3))
+
+
+class DecomposedDataset(PairDataset):
+    def __getitem__(self, index):
+        first, second = self.pairs[index]
+        # The first input is premise B, hypothesis A: does A follow from B?
+        forward = self.tokenizer(str(second), str(first), truncation=True, max_length=self.max_length)
+        reverse = self.tokenizer(str(first), str(second), truncation=True, max_length=self.max_length)
+        item = {"first": forward, "second": reverse, "labels": int(self.labels[index])}
+        if self.pair_groups is not None:
+            item["pair_group"] = self.pair_groups[index]
+        return item
+
+
+class DecomposedCollator:
+    def __init__(self, tokenizer):
+        self.padding = DataCollatorWithPadding(tokenizer)
+
+    def __call__(self, examples):
+        first = self.padding([example["first"] for example in examples])
+        second = self.padding([example["second"] for example in examples])
+        batch = {f"first_{key}": value for key, value in first.items()}
+        batch.update({f"second_{key}": value for key, value in second.items()})
+        batch["labels"] = torch.tensor([example["labels"] for example in examples])
+        if "pair_group" in examples[0]:
+            positions, matched = {}, []
+            for index, example in enumerate(examples):
+                group = example["pair_group"]
+                if group >= 0:
+                    if group in positions:
+                        matched.append((positions.pop(group), index))
+                    else:
+                        positions[group] = index
+            batch["pair_positions"] = torch.tensor(matched, dtype=torch.long).reshape(-1, 2)
+        return batch
 
 
 def find_reverse_pairs(pairs, pair_ids):
@@ -199,10 +257,11 @@ class ReversePairBatchSampler:
 
 
 class ConsistencyTrainer(Trainer):
-    def __init__(self, *, batch_sampler, consistency_weight, **kwargs):
+    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative", **kwargs):
         super().__init__(**kwargs)
         self.batch_sampler = batch_sampler
         self.consistency_weight = consistency_weight
+        self.consistency_mode = consistency_mode
         self.model_accepts_loss_kwargs = False
         self.reset_loss_totals()
 
@@ -244,13 +303,14 @@ class ConsistencyTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
         cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
-        loss, weighted_jsd, divergence = cross_entropy, 0.0, None
+        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
+        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
         if positions is not None and positions.numel():
             # Measured at weight 0 too, but only a positive weight adds it to the loss.
             divergence = pair_jsd(outputs.logits, positions)
             if self.consistency_weight:
                 weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = cross_entropy + weighted_jsd
+                loss = loss + weighted_jsd
                 weighted_jsd = weighted_jsd.detach()
         if model.training:
             self.batch_count += 1
@@ -260,6 +320,45 @@ class ConsistencyTrainer(Trainer):
                 self.pair_count += len(divergence)
                 self.jsd_total += divergence.detach().sum()
         # The Trainer expects the loss alone (or with the outputs); JSD is reported through log().
+        return (loss, outputs) if return_outputs else loss
+
+
+class DecomposedTrainer(ConsistencyTrainer):
+    def get_train_dataloader(self):
+        if self.batch_sampler is None:
+            return Trainer.get_train_dataloader(self)
+        return self.accelerator.prepare(torch.utils.data.DataLoader(
+            self.train_dataset, batch_sampler=self.batch_sampler, collate_fn=self.data_collator,
+            pin_memory=self.args.dataloader_pin_memory,
+        ))
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        labels = inputs["labels"]
+        positions = inputs.get("pair_positions")
+        first_inputs = {key[6:]: value for key, value in inputs.items() if key.startswith("first_")}
+        second_inputs = {key[7:]: value for key, value in inputs.items() if key.startswith("second_")}
+        first_logits = model(**first_inputs).logits
+        second_logits = model(**second_inputs).logits
+        targets = torch.tensor(BINARY_TARGETS, device=labels.device, dtype=torch.long)[labels]
+        cross_entropy = (torch.nn.functional.cross_entropy(first_logits, targets[:, 0])
+                         + torch.nn.functional.cross_entropy(second_logits, targets[:, 1])) / 2
+        logits = decomposed_log_probs(first_logits, second_logits)
+        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
+        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
+        if positions is not None and positions.numel():
+            divergence = pair_jsd(logits, positions)
+            if self.consistency_weight:
+                weighted_jsd = self.consistency_weight * divergence.mean()
+                loss = loss + weighted_jsd
+                weighted_jsd = weighted_jsd.detach()
+        if model.training:
+            self.batch_count += 1
+            self.ce_total += cross_entropy.detach()
+            self.weighted_jsd_total += weighted_jsd
+            if divergence is not None:
+                self.pair_count += len(divergence)
+                self.jsd_total += divergence.detach().sum()
+        outputs = SequenceClassifierOutput(loss=loss, logits=logits)
         return (loss, outputs) if return_outputs else loss
 
 
@@ -291,6 +390,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         raise ValueError("Training requires nonempty text pairs and one label per pair")
     if not math.isfinite(config.consistency_weight) or config.consistency_weight < 0:
         raise ValueError("consistency_weight must be finite and nonnegative")
+    if config.consistency_mode not in {"cumulative", "percentage"}:
+        raise ValueError("consistency_mode must be cumulative or percentage")
+    if config.consistency_mode == "percentage" and config.consistency_weight > 1:
+        raise ValueError("percentage consistency_weight must be between 0 and 1")
     if config.consistency_weight and not config.pair_batches:
         raise ValueError("Consistency loss requires pair_batches")
     pair_groups = None
@@ -310,15 +413,18 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     trust_remote_code = config.model == "gte-en-mlm-base"
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
     model = AutoModelForSequenceClassification.from_pretrained(
-        model_id, num_labels=len(LABELS), id2label=dict(enumerate(LABELS)), label2id=LABEL_TO_ID,
+        model_id, num_labels=2 if config.decompose else len(LABELS),
+        id2label={0: "NO", 1: "YES"} if config.decompose else dict(enumerate(LABELS)),
+        label2id={"NO": 0, "YES": 1} if config.decompose else LABEL_TO_ID,
         problem_type="single_label_classification", trust_remote_code=trust_remote_code,
     )
     if tokenizer.pad_token_id is None:
         tokenizer.add_special_tokens({"pad_token": "[PAD]"})
         model.resize_token_embeddings(len(tokenizer))
     model.config.pad_token_id = tokenizer.pad_token_id
-    dataset = PairDataset(pairs, labels, tokenizer, config.max_length, pair_groups)
-    val_dataset = PairDataset(val_pairs, val_labels, tokenizer, config.max_length)
+    dataset_class = DecomposedDataset if config.decompose else PairDataset
+    dataset = dataset_class(pairs, labels, tokenizer, config.max_length, pair_groups)
+    val_dataset = dataset_class(val_pairs, val_labels, tokenizer, config.max_length)
     val_reverse_pairs = [] if val_pair_ids is None else find_reverse_pairs(val_pairs, val_pair_ids)[0]
     # Checkpoints are temporary; the best weights are loaded before cleanup.
     with TemporaryDirectory(prefix="dico_training_") as temporary_dir:
@@ -332,16 +438,22 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             save_strategy="epoch", save_total_limit=2, report_to="none", logging_strategy="epoch",
             eval_strategy="epoch", per_device_eval_batch_size=config.batch_size,
             load_best_model_at_end=True, metric_for_best_model="eval_f1", greater_is_better=True,
+            remove_unused_columns=not config.decompose,
         )
         trainer_options = dict(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
-                               data_collator=DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
-                               compute_metrics=partial(validation_metrics, pair_positions=val_reverse_pairs))
+                               data_collator=DecomposedCollator(tokenizer) if config.decompose else DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
+                               compute_metrics=partial(validation_metrics, pair_positions=val_reverse_pairs, decompose=config.decompose))
+        batch_sampler = None
         if config.pair_batches:
             batch_sampler = ReversePairBatchSampler(
                 reverse_pairs, singles, config.batch_size, config.seed, config.pair_batch_layout,
             )
+        if config.decompose:
+            trainer = DecomposedTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
+                                        consistency_mode=config.consistency_mode, **trainer_options)
+        elif config.pair_batches:
             trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                         **trainer_options)
+                                         consistency_mode=config.consistency_mode, **trainer_options)
         else:
             trainer = Trainer(**trainer_options)
         trainer.remove_callback(ProgressCallback)
@@ -371,10 +483,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
                 label: {metric: eval_log[f"eval_{label}_{metric}"] for metric in ("precision", "recall", "f1")}
                 for label in LABELS
             }
-            # train_loss = train_ce + train_weighted_jsd. Without pair batches the loss is only
-            # cross-entropy and no training JSD is measured. val_loss is always only cross-entropy.
+            # train_ce is unweighted; validation loss is always cross-entropy.
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
                                  "train_ce": train_log.get("ce", train_log["loss"]),
+                                 "train_weighted_ce": train_log.get("ce", train_log["loss"]) * (1 - config.consistency_weight if config.consistency_mode == "percentage" else 1),
                                  "train_jsd": train_log.get("jsd"),
                                  "train_weighted_jsd": train_log.get("weighted_jsd", 0.0),
                                  "val_loss": eval_log["eval_loss"], "val_jsd": eval_log.get("eval_jsd"),
