@@ -36,6 +36,12 @@ The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall
 
 Each run prints loss and Jensen-Shannon divergence (JSD) per epoch and stores them in `loss_history`: `train_loss` is `train_ce` (cross-entropy) plus `train_weighted_jsd` (weight × JSD), `train_jsd` is the unweighted JSD per reverse pair, and `val_jsd` is the unweighted JSD of the validation reverse pairs. `val_loss` is cross-entropy only. Training JSD is only measured with `--pair-batches` (also at weight 0). The JSD values are for analysis, for example to choose the weight by hand.
 
+Use `--consistency-mode percentage` to combine the losses as `(1 - weight) * cross-entropy + weight * JSD`; its weight must be between 0 and 1. The default `cumulative` mode uses `cross-entropy + weight * JSD`. The percentage formula applies to every training batch, including batches with no reverse pairs (whose JSD contribution is zero). Validation loss remains unweighted cross-entropy. For example:
+
+```bash
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --consistency-mode percentage --save
+```
+
 `--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses weighted F1 on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
 
 ## Hyperparameter tuning
@@ -70,7 +76,7 @@ python Main.py --evaluate-saved 1
 
 The model is evaluated and, with `--save`, exported.
 
-Training results, settings, and metrics are saved in `results.csv`. Create plots by result ID:
+Training results, settings, and metrics are saved in `results.csv`. The `loss-jsd` plot shows weighted training JSD, weighted training cross-entropy, total training loss, and validation loss (unweighted cross-entropy). Create plots by result ID:
 
 ```bash
 python Visualization.py 1 loss

@@ -107,6 +107,7 @@ class TrainingConfig:
     warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
     pair_batches: bool = False
     consistency_weight: float = 0.0
+    consistency_mode: str = "cumulative"
     pair_batch_layout: str = "mixed"
     decompose: bool = False
 
@@ -256,10 +257,11 @@ class ReversePairBatchSampler:
 
 
 class ConsistencyTrainer(Trainer):
-    def __init__(self, *, batch_sampler, consistency_weight, **kwargs):
+    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative", **kwargs):
         super().__init__(**kwargs)
         self.batch_sampler = batch_sampler
         self.consistency_weight = consistency_weight
+        self.consistency_mode = consistency_mode
         self.model_accepts_loss_kwargs = False
         self.reset_loss_totals()
 
@@ -301,13 +303,14 @@ class ConsistencyTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
         cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
-        loss, weighted_jsd, divergence = cross_entropy, 0.0, None
+        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
+        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
         if positions is not None and positions.numel():
             # Measured at weight 0 too, but only a positive weight adds it to the loss.
             divergence = pair_jsd(outputs.logits, positions)
             if self.consistency_weight:
                 weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = cross_entropy + weighted_jsd
+                loss = loss + weighted_jsd
                 weighted_jsd = weighted_jsd.detach()
         if model.training:
             self.batch_count += 1
@@ -340,7 +343,8 @@ class DecomposedTrainer(ConsistencyTrainer):
         cross_entropy = (torch.nn.functional.cross_entropy(first_logits, targets[:, 0])
                          + torch.nn.functional.cross_entropy(second_logits, targets[:, 1])) / 2
         logits = decomposed_log_probs(first_logits, second_logits)
-        loss, weighted_jsd, divergence = cross_entropy, 0.0, None
+        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
+        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
         if positions is not None and positions.numel():
             divergence = pair_jsd(logits, positions)
             if self.consistency_weight:
@@ -386,6 +390,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         raise ValueError("Training requires nonempty text pairs and one label per pair")
     if not math.isfinite(config.consistency_weight) or config.consistency_weight < 0:
         raise ValueError("consistency_weight must be finite and nonnegative")
+    if config.consistency_mode not in {"cumulative", "percentage"}:
+        raise ValueError("consistency_mode must be cumulative or percentage")
+    if config.consistency_mode == "percentage" and config.consistency_weight > 1:
+        raise ValueError("percentage consistency_weight must be between 0 and 1")
     if config.consistency_weight and not config.pair_batches:
         raise ValueError("Consistency loss requires pair_batches")
     pair_groups = None
@@ -442,10 +450,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             )
         if config.decompose:
             trainer = DecomposedTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                        **trainer_options)
+                                        consistency_mode=config.consistency_mode, **trainer_options)
         elif config.pair_batches:
             trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                         **trainer_options)
+                                         consistency_mode=config.consistency_mode, **trainer_options)
         else:
             trainer = Trainer(**trainer_options)
         trainer.remove_callback(ProgressCallback)
@@ -475,10 +483,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
                 label: {metric: eval_log[f"eval_{label}_{metric}"] for metric in ("precision", "recall", "f1")}
                 for label in LABELS
             }
-            # train_loss = train_ce + train_weighted_jsd. Without pair batches the loss is only
-            # cross-entropy and no training JSD is measured. val_loss is always only cross-entropy.
+            # train_ce is unweighted; validation loss is always cross-entropy.
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
                                  "train_ce": train_log.get("ce", train_log["loss"]),
+                                 "train_weighted_ce": train_log.get("ce", train_log["loss"]) * (1 - config.consistency_weight if config.consistency_mode == "percentage" else 1),
                                  "train_jsd": train_log.get("jsd"),
                                  "train_weighted_jsd": train_log.get("weighted_jsd", 0.0),
                                  "val_loss": eval_log["eval_loss"], "val_jsd": eval_log.get("eval_jsd"),

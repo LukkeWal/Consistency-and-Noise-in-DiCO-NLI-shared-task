@@ -31,10 +31,10 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
-def print_loss_history(loss_history, weight):
+def print_loss_history(loss_history, weight, mode):
     """Print loss next to JSD per epoch, to help choose the consistency weight by hand."""
-    columns = ("train_loss", "train_ce", "train_jsd", "train_weighted_jsd", "val_loss", "val_jsd")
-    print(f"\nLoss and JSD per epoch (consistency weight {weight:g}; train_loss = train_ce + train_weighted_jsd)")
+    columns = ("train_loss", "train_ce", "train_weighted_ce", "train_jsd", "train_weighted_jsd", "val_loss", "val_jsd")
+    print(f"\nLoss and JSD per epoch (mode {mode}, consistency weight {weight:g}; train_loss = train_weighted_ce + train_weighted_jsd)")
     print(f"{'epoch':>5} " + " ".join(f"{name:>18}" for name in columns))
     for row in loss_history:
         values = ("-" if row[name] is None else f"{row[name]:.4f}" for name in columns)
@@ -106,6 +106,8 @@ def main():
                         help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
     parser.add_argument("--consistency-weight", type=float, default=0.0,
                         help="Weight of the directional consistency loss (requires --pair-batches)")
+    parser.add_argument("--consistency-mode", choices=("cumulative", "percentage"), default="cumulative",
+                        help="Combine CE and JSD cumulatively (default) or as a weighted percentage")
     parser.add_argument("--decompose", action="store_true",
                         help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -140,6 +142,8 @@ def main():
         parser.error("--train-limit must be at least 1")
     if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
         parser.error("--consistency-weight must be finite and nonnegative")
+    if args.consistency_mode == "percentage" and args.consistency_weight > 1:
+        parser.error("--consistency-weight must be between 0 and 1 in percentage mode")
     if args.consistency_weight and not pair_batches:
         parser.error("--consistency-weight requires --pair-batches")
     if pair_batches and args.batch_size < 2 and not args.tune_trials:
@@ -188,7 +192,7 @@ def main():
                                 precision=args.precision, patience=args.patience,
                                 deterministic=args.deterministic, train_limit=args.train_limit,
                                 warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
-                                consistency_weight=args.consistency_weight,
+                                consistency_weight=args.consistency_weight, consistency_mode=args.consistency_mode,
                                 pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
         trials = []
         if args.tune_trials:
@@ -200,7 +204,7 @@ def main():
         model, tokenizer, loss_history, best_epoch = train_encoder(
             pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids,
         )
-        print_loss_history(loss_history, args.consistency_weight)
+        print_loss_history(loss_history, args.consistency_weight, args.consistency_mode)
         best_validation = next(row for row in loss_history if row["epoch"] == best_epoch)
         negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
         print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_f1']:.4f} | "
