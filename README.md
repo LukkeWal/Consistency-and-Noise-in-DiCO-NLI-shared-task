@@ -86,3 +86,14 @@ python Visualization.py 1 confusion-matrix
 - `Evaluator.py`: evaluates models and records results.
 - `Main.py`: connects the pipeline.
 - `Visualization.py`: plots results.
+
+## Decomposed entailment
+
+Use `--decompose` to train one binary classifier on both directions of each pair. The first direction asks whether text A follows from text B, and the second asks whether B follows from A. Their yes/no answers map respectively to backward entailment (yes/no), equivalence (yes/yes), forward entailment (no/yes), and negative/other (no/no). Binary cross-entropy is averaged across the two directions; validation F1 and development metrics use the reconstructed four labels.
+
+```bash
+python Main.py --model bert-base-uncased --decompose --save
+python Main.py --model bert-base-uncased --decompose --pair-batches mixed --consistency-weight 0.5 --tune-trials 30 --epochs 10 --save
+```
+
+Decomposition also works with paired batching, consistency loss, Hyperband, and saved-model evaluation. For the consistency loss, the two binary probabilities are combined into a four-label distribution by multiplying the directional probabilities. With dropout during training, repeated predictions for reverse pairs can differ, so the penalty can encourage stability across those passes. At inference, reversed predictions are symmetric, but the official soft consistency score does not count negative/other predictions as consistent. Decomposition roughly doubles the encoder work per example.

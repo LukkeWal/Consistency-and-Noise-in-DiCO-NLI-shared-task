@@ -106,6 +106,8 @@ def main():
                         help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
     parser.add_argument("--consistency-weight", type=float, default=0.0,
                         help="Weight of the directional consistency loss (requires --pair-batches)")
+    parser.add_argument("--decompose", action="store_true",
+                        help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--tune-trials", type=int, metavar="N", default=0,
                         help="Tune learning rate, batch size, weight decay and warmup with N Optuna Hyperband trials")
@@ -148,13 +150,14 @@ def main():
         if args.save:
             parser.error("--save cannot be used with --evaluate-saved")
         if (args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED
-                or args.train_limit is not None or pair_batches):
+                or args.train_limit is not None or pair_batches or args.decompose):
             parser.error("Training options cannot be used with --evaluate-saved")
         paths = list((project_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
         if len(paths) != 1 or not paths[0].is_dir():
             parser.error(f"No unique saved model found for result ID {args.evaluate_saved}")
         model, tokenizer, settings = load_saved_model(paths[0])
-        report = evaluate(model, tokenizer, max_length=settings["max_length"], batch_size=settings["batch_size"])
+        report = evaluate(model, tokenizer, max_length=settings["max_length"], batch_size=settings["batch_size"],
+                          decompose=settings.get("decompose", False))
         print_report(report)
         return
     train_path = project_dir / "data/train.csv"
@@ -186,7 +189,7 @@ def main():
                                 deterministic=args.deterministic, train_limit=args.train_limit,
                                 warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
                                 consistency_weight=args.consistency_weight,
-                                pair_batch_layout=args.pair_batch_layout or "mixed")
+                                pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
         trials = []
         if args.tune_trials:
             best_params, trials = tune_hyperparameters(
@@ -202,7 +205,8 @@ def main():
         negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
         print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_f1']:.4f} | "
               f"NEGATIVE_OTHER precision {negative['precision']:.4f}, recall {negative['recall']:.4f}, F1 {negative['f1']:.4f}")
-        report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size)
+        report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size,
+                          decompose=config.decompose)
         # All runs from one call share the first run's ID as group_id.
         result_id = append_result(report, asdict(config), loss_history, best_epoch, group_id=group_id)
         group_id = group_id or result_id
