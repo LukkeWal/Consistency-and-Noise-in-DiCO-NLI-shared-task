@@ -108,6 +108,13 @@ def main():
                         help="Weight of the directional consistency loss (requires --pair-batches)")
     parser.add_argument("--consistency-mode", choices=("cumulative", "percentage"), default="cumulative",
                         help="Combine CE and JSD cumulatively (default) or as a weighted percentage")
+    parser.add_argument("--consistency-target", choices=("current", "past"), default="current",
+                        help="Compare with the partner's current prediction (default) or a running average "
+                             "of its predictions from earlier epochs")
+    parser.add_argument("--ema-decay", type=float, default=0.6,
+                        help="Decay of the running average used by --consistency-target past (default: 0.6)")
+    parser.add_argument("--target-warmup-epochs", type=int, default=1,
+                        help="Epochs that use the current target before switching to the past target (default: 1)")
     parser.add_argument("--decompose", action="store_true",
                         help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -146,6 +153,15 @@ def main():
         parser.error("--consistency-weight must be between 0 and 1 in percentage mode")
     if args.consistency_weight and not pair_batches:
         parser.error("--consistency-weight requires --pair-batches")
+    if args.consistency_target == "past":
+        if not args.consistency_weight:
+            parser.error("--consistency-target past requires a positive --consistency-weight")
+        if args.decompose:
+            parser.error("--consistency-target past does not support --decompose yet")
+        if not 0 <= args.ema_decay < 1:
+            parser.error("--ema-decay must be at least 0 and below 1")
+        if args.target_warmup_epochs < 0:
+            parser.error("--target-warmup-epochs must be nonnegative")
     if pair_batches and args.batch_size < 2 and not args.tune_trials:
         parser.error("--pair-batches requires --batch-size of at least 2")
     seed_list = [args.seed + i for i in range(args.num_seeds)]
@@ -193,7 +209,9 @@ def main():
                                 deterministic=args.deterministic, train_limit=args.train_limit,
                                 warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
                                 consistency_weight=args.consistency_weight, consistency_mode=args.consistency_mode,
-                                pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
+                                pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose,
+                                consistency_target=args.consistency_target, ema_decay=args.ema_decay,
+                                target_warmup_epochs=args.target_warmup_epochs)
         trials = []
         if args.tune_trials:
             best_params, trials = tune_hyperparameters(

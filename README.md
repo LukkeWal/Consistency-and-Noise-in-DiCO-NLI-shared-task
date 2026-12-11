@@ -44,6 +44,14 @@ python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --c
 
 `--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses weighted F1 on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
 
+### Past predictions as the consistency target (exploratory)
+
+With `--consistency-target past`, the JSD term no longer compares the two current predictions of a reverse pair. Instead, each current prediction is compared with a running average (EMA) of its partner's predictions from earlier epochs, after swapping forward and backward entailment. The target is detached, so only the current prediction is pulled toward it. This is similar to temporal ensembling. During the first `--target-warmup-epochs` epochs (default 1), the normal current-pair JSD is used. `--ema-decay` (default 0.6) sets how much weight older epochs keep. The averages are bias-corrected, so early epochs are not pulled toward zero. Inference is unchanged. The logged `train_jsd` stays the JSD between the current predictions so runs remain comparable, while `train_weighted_jsd` is the weighted past-target term. This option requires a positive `--consistency-weight` and does not support `--decompose` yet.
+
+```bash
+python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 1 --consistency-target past --save
+```
+
 ## Hyperparameter tuning
 
 Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and validation loss on `data/val.csv` for pruning and selection; within each training run, checkpoint selection and early stopping use validation weighted F1. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.

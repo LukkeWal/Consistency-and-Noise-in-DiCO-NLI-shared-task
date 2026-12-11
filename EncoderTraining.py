@@ -30,16 +30,32 @@ REVERSE_LABEL_IDS = [
     for label in LABELS
 ]
 PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
+CONSISTENCY_TARGETS = ("current", "past")
+
+
+def jsd(first, second):
+    """Jensen-Shannon divergence between rows of two log-probability tensors."""
+    midpoint = torch.logaddexp(first, second) - math.log(2)
+    return (first.exp() * (first - midpoint) + second.exp() * (second - midpoint)).sum(dim=-1) / 2
 
 
 def pair_jsd(logits, positions):
     """Jensen-Shannon divergence for each (row, reversed row) pair in `positions`."""
     log_probs = logits.float().log_softmax(dim=-1)
-    first = log_probs[positions[:, 0]]
-    reversed_second = log_probs[positions[:, 1]][:, REVERSE_LABEL_IDS]
-    midpoint = torch.logaddexp(first, reversed_second) - math.log(2)
-    return (first.exp() * (first - midpoint)
-            + reversed_second.exp() * (reversed_second - midpoint)).sum(dim=-1) / 2
+    return jsd(log_probs[positions[:, 0]], log_probs[positions[:, 1]][:, REVERSE_LABEL_IDS])
+
+
+def past_pair_jsd(logits, positions, past_log_probs):
+    """JSD of each current prediction against its partner's past prediction, label-swapped.
+
+    `past_log_probs` holds one detached row per batch row, so the gradient only flows
+    through the current predictions. Both directions of a pair are averaged.
+    """
+    log_probs = logits.float().log_softmax(dim=-1)
+    first, second = positions[:, 0], positions[:, 1]
+    forward = jsd(log_probs[first], past_log_probs[second][:, REVERSE_LABEL_IDS])
+    backward = jsd(log_probs[second], past_log_probs[first][:, REVERSE_LABEL_IDS])
+    return (forward + backward) / 2
 
 
 def validation_metrics(prediction, pair_positions=(), decompose=False):
@@ -110,6 +126,10 @@ class TrainingConfig:
     consistency_mode: str = "cumulative"
     pair_batch_layout: str = "mixed"
     decompose: bool = False
+    # "past": the JSD target is a running average of the partner's predictions from earlier epochs.
+    consistency_target: str = "current"
+    ema_decay: float = 0.6
+    target_warmup_epochs: int = 1
 
 
 class PairDataset(torch.utils.data.Dataset):
@@ -130,6 +150,7 @@ class PairDataset(torch.utils.data.Dataset):
         tokens["labels"] = int(self.labels[index])
         if self.pair_groups is not None:
             tokens["pair_group"] = self.pair_groups[index]
+            tokens["row_index"] = index
         return tokens
 
 
@@ -257,13 +278,38 @@ class ReversePairBatchSampler:
 
 
 class ConsistencyTrainer(Trainer):
-    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative", **kwargs):
+    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative",
+                 consistency_target="current", ema_decay=0.6, target_warmup_epochs=1, **kwargs):
         super().__init__(**kwargs)
         self.batch_sampler = batch_sampler
         self.consistency_weight = consistency_weight
         self.consistency_mode = consistency_mode
+        self.consistency_target = consistency_target
+        self.ema_decay = ema_decay
+        self.target_warmup_epochs = target_warmup_epochs
+        # Running average of each training row's predicted probabilities, and how often it was updated.
+        self.past_probs = self.past_updates = None
         self.model_accepts_loss_kwargs = False
         self.reset_loss_totals()
+
+    def past_log_probs(self, rows):
+        """Bias-corrected running average for `rows`, and whether each row has one yet."""
+        if self.past_probs is None:
+            return None, torch.zeros(len(rows), dtype=torch.bool, device=rows.device)
+        updates = self.past_updates[rows]
+        correction = 1 - self.ema_decay ** updates.clamp(min=1).float()
+        probs = self.past_probs[rows] / correction.unsqueeze(-1)
+        return probs.clamp(min=1e-12).log(), updates > 0
+
+    def update_past(self, rows, logits):
+        probs = logits.detach().float().softmax(dim=-1)
+        if self.past_probs is None:
+            size = len(self.train_dataset)
+            self.past_probs = torch.zeros(size, probs.shape[-1], device=probs.device)
+            self.past_updates = torch.zeros(size, dtype=torch.long, device=probs.device)
+        rows = rows.to(probs.device)
+        self.past_probs[rows] = self.ema_decay * self.past_probs[rows] + (1 - self.ema_decay) * probs
+        self.past_updates[rows] += 1
 
     def reset_loss_totals(self):
         """Clear the training totals collected since the last log."""
@@ -289,8 +335,10 @@ class ConsistencyTrainer(Trainer):
     def collate_pairs(self, examples):
         positions = {}
         pair_positions = []
+        rows = []
         for index, example in enumerate(examples):
             group = example.pop("pair_group")
+            rows.append(example.pop("row_index"))
             if group >= 0:
                 if group in positions:
                     pair_positions.append((positions.pop(group), index))
@@ -298,20 +346,33 @@ class ConsistencyTrainer(Trainer):
                     positions[group] = index
         batch = self.data_collator(examples)
         batch["pair_positions"] = torch.tensor(pair_positions, dtype=torch.long).reshape(-1, 2)
+        batch["row_indices"] = torch.tensor(rows, dtype=torch.long)
         return batch
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
+        rows = inputs.pop("row_indices", None)
         cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
         ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
         loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
+        use_past = (self.consistency_target == "past" and model.training and rows is not None)
         if positions is not None and positions.numel():
             # Measured at weight 0 too, but only a positive weight adds it to the loss.
+            # The logged JSD is always between the current predictions, so runs stay comparable.
             divergence = pair_jsd(outputs.logits, positions)
             if self.consistency_weight:
-                weighted_jsd = self.consistency_weight * divergence.mean()
+                term = divergence
+                if use_past and self.state.epoch >= self.target_warmup_epochs:
+                    # Read the targets before this batch updates them: they come from earlier epochs.
+                    past, seen = self.past_log_probs(rows.to(outputs.logits.device))
+                    if past is not None:
+                        both_seen = seen[positions[:, 0]] & seen[positions[:, 1]]
+                        term = torch.where(both_seen, past_pair_jsd(outputs.logits, positions, past), divergence)
+                weighted_jsd = self.consistency_weight * term.mean()
                 loss = loss + weighted_jsd
                 weighted_jsd = weighted_jsd.detach()
+        if use_past:
+            self.update_past(rows, outputs.logits)
         if model.training:
             self.batch_count += 1
             self.ce_total += cross_entropy.detach()
@@ -396,6 +457,15 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         raise ValueError("percentage consistency_weight must be between 0 and 1")
     if config.consistency_weight and not config.pair_batches:
         raise ValueError("Consistency loss requires pair_batches")
+    if config.consistency_target not in CONSISTENCY_TARGETS:
+        raise ValueError(f"consistency_target must be one of {', '.join(CONSISTENCY_TARGETS)}")
+    if config.consistency_target == "past":
+        if not config.consistency_weight:
+            raise ValueError("The past consistency target requires a positive consistency_weight")
+        if config.decompose:
+            raise ValueError("The past consistency target does not support decompose yet")
+        if not 0 <= config.ema_decay < 1 or config.target_warmup_epochs < 0:
+            raise ValueError("ema_decay must be in [0, 1) and target_warmup_epochs nonnegative")
     pair_groups = None
     if config.pair_batches:
         if config.pair_batch_layout not in PAIR_BATCH_LAYOUTS:
@@ -453,7 +523,9 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
                                         consistency_mode=config.consistency_mode, **trainer_options)
         elif config.pair_batches:
             trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                         consistency_mode=config.consistency_mode, **trainer_options)
+                                         consistency_mode=config.consistency_mode,
+                                         consistency_target=config.consistency_target, ema_decay=config.ema_decay,
+                                         target_warmup_epochs=config.target_warmup_epochs, **trainer_options)
         else:
             trainer = Trainer(**trainer_options)
         trainer.remove_callback(ProgressCallback)
