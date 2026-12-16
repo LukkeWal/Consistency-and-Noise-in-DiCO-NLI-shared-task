@@ -6,6 +6,17 @@ Run preprocessing to clean data and create a reproducible train/validation split
 python PreProcessing.py
 ```
 
+By default, the training set contains 2,329 examples. Running python PreProcessing.py --reverse-negative adds the reversed version of each NEGATIVE_OTHER example, 
+assuming that the label stays the same when swapping the inputs. This increases the training set to 2,700 examples. The validation and dev sets remain unchanged.
+
+To switch back to the original training set, 
+run python PreProcessing.py --no-reverse-negative or leave out the flag.
+
+```bash
+python PreProcessing.py --reverse-negative
+python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 1.2 --no-negative-jsd
+```
+
 Train and evaluate a model (`--save` saves it)<br>
 See all options with `python Main.py --help`. 
 
@@ -34,9 +45,22 @@ python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --c
 
 The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 
-Each run prints loss and Jensen-Shannon divergence (JSD) per epoch and stores them in `loss_history`: `train_loss` is `train_ce` (cross-entropy) plus `train_weighted_jsd` (weight × JSD), `train_jsd` is the unweighted JSD per reverse pair, and `val_jsd` is the unweighted JSD of the validation reverse pairs. `val_loss` is cross-entropy only. Training JSD is only measured with `--pair-batches` (also at weight 0). The JSD values are for analysis, for example to choose the weight by hand.
+When using --pair-batches, the default loss function is paired. We calculate the cross-entropy (CE) for both directions of each pair and add the Jensen-Shannon Divergence (JSD) multiplied by lambda. Examples without a reverse pair only contribute to the CE loss.
 
-Use `--consistency-mode percentage` to combine the losses as `(1 - weight) * cross-entropy + weight * JSD`; its weight must be between 0 and 1. The default `cumulative` mode uses `cross-entropy + weight * JSD`. The percentage formula applies to every training batch, including batches with no reverse pairs (whose JSD contribution is zero). Validation loss remains unweighted cross-entropy. For example:
+The total loss is divided by the number of pairs and single examples combined. This means that even when lambda is set to zero, the loss is calculated slightly differently from the standard CE baseline.
+
+There are two options for --consistency-schedule:
+- fixed (default) keeps lambda constant throughout training.
+- linear gradually increases lambda from zero to the specified weight during training. If training stops early, lambda might not reach its final value.
+For example, to gradually increase lambda from 0 to 0.5:
+```bash
+python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 0.5 --consistency-schedule linear
+```
+During training, train_ce and train_weighted_jsd show how much each component contributes to the total loss. train_jsd shows the average JSD per pair before applying the weight. During validation, only CE is used to calculate the loss, and JSD is reported separately.
+
+The previous loss functions are still available through --consistency-mode:
+- cumulative calculates CE + weight * JSD, where CE and JSD are averaged separately.
+- percentage calculates (1 - weight) * CE + weight * JSD, where the weight must be between 0 and 1.
 
 ```bash
 python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --consistency-mode percentage --save

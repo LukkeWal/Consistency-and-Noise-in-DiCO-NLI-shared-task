@@ -29,6 +29,7 @@ REVERSE_LABEL_IDS = [
                  "FORWARD_ENTAILMENT": "BACKWARD_ENTAILMENT"}.get(label, label)]
     for label in LABELS
 ]
+CONSISTENCY_MODES = ("paired", "cumulative", "percentage")
 PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
 
 
@@ -107,7 +108,9 @@ class TrainingConfig:
     warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
     pair_batches: bool = False
     consistency_weight: float = 0.0
-    consistency_mode: str = "cumulative"
+    consistency_mode: str = "paired"
+    consistency_schedule: str = "fixed"
+    exclude_negative_jsd: bool = False
     pair_batch_layout: str = "mixed"
     decompose: bool = False
 
@@ -257,11 +260,14 @@ class ReversePairBatchSampler:
 
 
 class ConsistencyTrainer(Trainer):
-    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative", **kwargs):
+    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="paired",
+                 consistency_schedule="fixed", exclude_negative_jsd=False, **kwargs):
         super().__init__(**kwargs)
         self.batch_sampler = batch_sampler
         self.consistency_weight = consistency_weight
         self.consistency_mode = consistency_mode
+        self.consistency_schedule = consistency_schedule
+        self.exclude_negative_jsd = exclude_negative_jsd
         self.model_accepts_loss_kwargs = False
         self.reset_loss_totals()
 
@@ -302,25 +308,38 @@ class ConsistencyTrainer(Trainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
+        labels = inputs["labels"]
         cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
-        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
-        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
-        if positions is not None and positions.numel():
-            # Measured at weight 0 too, but only a positive weight adds it to the loss.
-            divergence = pair_jsd(outputs.logits, positions)
-            if self.consistency_weight:
-                weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = loss + weighted_jsd
-                weighted_jsd = weighted_jsd.detach()
-        if model.training:
-            self.batch_count += 1
-            self.ce_total += cross_entropy.detach()
-            self.weighted_jsd_total += weighted_jsd
-            if divergence is not None:
-                self.pair_count += len(divergence)
-                self.jsd_total += divergence.detach().sum()
-        # The Trainer expects the loss alone (or with the outputs); JSD is reported through log().
+        loss = self.batch_loss(cross_entropy, outputs.logits, positions, labels) if model.training else cross_entropy
         return (loss, outputs) if return_outputs else loss
+
+    def batch_loss(self, cross_entropy, logits, positions, labels=None):
+        """Combine row-mean CE and aligned pair divergences during training."""
+        weight = self.consistency_weight
+        if self.consistency_schedule == "linear" and self.state.max_steps > 1:
+            weight *= self.state.global_step / (self.state.max_steps - 1)
+
+        pairs = len(positions) if positions is not None else 0
+        # Each pair occupies two rows but contributes one unit to the denominator.
+        units = len(logits) - pairs
+        paired = self.consistency_mode == "paired"
+        if paired:
+            cross_entropy = cross_entropy * (len(logits) / units)
+        ce_factor = 1 - weight if self.consistency_mode == "percentage" else 1.0
+        weighted_jsd = 0.0
+        # Keep every pair in the normalizer and both CE terms for the ablation.
+        if pairs and self.exclude_negative_jsd:
+            positions = positions[(labels[positions] != LABEL_TO_ID["NEGATIVE_OTHER"]).all(dim=1)]
+            pairs = len(positions)
+        if pairs:
+            divergence = pair_jsd(logits, positions)
+            weighted_jsd = weight * divergence.sum() / (units if paired else pairs)
+            self.pair_count += pairs
+            self.jsd_total += divergence.detach().sum()
+            self.weighted_jsd_total += weighted_jsd.detach()
+        self.batch_count += 1
+        self.ce_total += cross_entropy.detach()
+        return ce_factor * cross_entropy + weighted_jsd
 
 
 class DecomposedTrainer(ConsistencyTrainer):
@@ -343,21 +362,7 @@ class DecomposedTrainer(ConsistencyTrainer):
         cross_entropy = (torch.nn.functional.cross_entropy(first_logits, targets[:, 0])
                          + torch.nn.functional.cross_entropy(second_logits, targets[:, 1])) / 2
         logits = decomposed_log_probs(first_logits, second_logits)
-        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
-        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
-        if positions is not None and positions.numel():
-            divergence = pair_jsd(logits, positions)
-            if self.consistency_weight:
-                weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = loss + weighted_jsd
-                weighted_jsd = weighted_jsd.detach()
-        if model.training:
-            self.batch_count += 1
-            self.ce_total += cross_entropy.detach()
-            self.weighted_jsd_total += weighted_jsd
-            if divergence is not None:
-                self.pair_count += len(divergence)
-                self.jsd_total += divergence.detach().sum()
+        loss = self.batch_loss(cross_entropy, logits, positions) if model.training else cross_entropy
         outputs = SequenceClassifierOutput(loss=loss, logits=logits)
         return (loss, outputs) if return_outputs else loss
 
@@ -390,8 +395,12 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         raise ValueError("Training requires nonempty text pairs and one label per pair")
     if not math.isfinite(config.consistency_weight) or config.consistency_weight < 0:
         raise ValueError("consistency_weight must be finite and nonnegative")
-    if config.consistency_mode not in {"cumulative", "percentage"}:
-        raise ValueError("consistency_mode must be cumulative or percentage")
+    if config.consistency_mode not in CONSISTENCY_MODES:
+        raise ValueError(f"Unknown consistency mode: {config.consistency_mode}")
+    if config.consistency_schedule not in ("fixed", "linear"):
+        raise ValueError("Unknown consistency schedule")
+    if config.consistency_schedule == "linear" and (config.consistency_mode != "paired" or not config.pair_batches):
+        raise ValueError("Linear scheduling requires paired mode and pair batches")
     if config.consistency_mode == "percentage" and config.consistency_weight > 1:
         raise ValueError("percentage consistency_weight must be between 0 and 1")
     if config.consistency_weight and not config.pair_batches:
@@ -450,10 +459,13 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             )
         if config.decompose:
             trainer = DecomposedTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                        consistency_mode=config.consistency_mode, **trainer_options)
+                                        consistency_mode=config.consistency_mode,
+                                        consistency_schedule=config.consistency_schedule, **trainer_options)
         elif config.pair_batches:
             trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                         consistency_mode=config.consistency_mode, **trainer_options)
+                                         exclude_negative_jsd=config.exclude_negative_jsd,
+                                         consistency_mode=config.consistency_mode,
+                                        consistency_schedule=config.consistency_schedule, **trainer_options)
         else:
             trainer = Trainer(**trainer_options)
         trainer.remove_callback(ProgressCallback)

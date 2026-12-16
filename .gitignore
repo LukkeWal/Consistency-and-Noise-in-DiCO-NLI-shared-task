@@ -6,3 +6,4 @@
 .venv/
 __pycache__/
 /results.csv
+/ranking_42_bert.csv

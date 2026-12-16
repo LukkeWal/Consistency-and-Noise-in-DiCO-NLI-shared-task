@@ -6,6 +6,7 @@ Each split is cleaned independently. The official reference and submission
 files are intentionally left untouched for use with the official scorer.
 """
 
+import argparse
 import csv
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -113,7 +114,20 @@ def clean_file(path, report):
     return len(rows), len(kept)
 
 
-def split_training_data(path):
+def negative_reversals(rows):
+    """Assume NEGATIVE_OTHER is symmetric for unpaired training examples."""
+    existing = {(r["pair_id"], r["text1"], r["text2"]) for r in rows}
+    for row in rows:
+        if row["label"] != "NEGATIVE_OTHER":
+            continue
+        if (row["pair_id"], row["text2"], row["text1"]) in existing:
+            continue
+        yield dict(row, instance_id=row["instance_id"] + "__reverse_negative",
+                   text1=row["text2"], text2=row["text1"],
+                   text1_lang=row["text2_lang"], text2_lang=row["text1_lang"])
+
+
+def split_training_data(path, *, reverse_negative=False):
     """Create an exact-size, label-stratified split without separating pairs."""
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
@@ -177,17 +191,26 @@ def split_training_data(path):
             val_indices.update(group)
     if len(val_indices) != VALIDATION_SIZE:
         raise RuntimeError("Validation split has an unexpected number of rows")
-    val_path = OUTPUT_DIR / "val.csv"
-    for output_path, select_val in ((path, False), (val_path, True)):
+    train = [row for i, row in enumerate(rows) if i not in val_indices]
+    val = [row for i, row in enumerate(rows) if i in val_indices]
+    if reverse_negative:
+        extra = list(negative_reversals(train))
+        train.extend(extra)
+        print(f"Added {len(extra)} NEGATIVE_OTHER reversals to training")
+    for output_path, split in ((path, train), (OUTPUT_DIR / "val.csv", val)):
         with output_path.open("w", encoding="utf-8", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=fields)
             writer.writeheader()
-            writer.writerows(row for i, row in enumerate(rows) if (i in val_indices) == select_val)
-    print(f"Training split: {len(rows) - len(val_indices)} rows; validation split: {len(val_indices)} rows (seed {SPLIT_SEED})")
+            writer.writerows(split)
+    print(f"Training split: {len(train)} rows; validation split: {len(val)} rows (seed {SPLIT_SEED})")
     print("Validation labels:", dict(Counter(rows[i]["label"] for i in val_indices)))
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Clean and split DiCo-NLI data")
+    parser.add_argument("--reverse-negative", action=argparse.BooleanOptionalAction, default=False,
+                        help="Add reversed NEGATIVE_OTHER examples to train.csv only (default: originals only)")
+    args = parser.parse_args()
     paths = sorted(RAW_DIR.glob("*_track1_participant_labeled.csv"))
     if not paths:
         raise FileNotFoundError(f"No track 1 participant labeled CSV files found in {RAW_DIR}")
@@ -197,7 +220,7 @@ def main():
         _, kept = clean_file(path, report)
         print(f"{path.name}: kept {kept} rows")
         if "_train_track1_" in path.name:
-            split_training_data(OUTPUT_DIR / "train.csv")
+            split_training_data(OUTPUT_DIR / "train.csv", reverse_negative=args.reverse_negative)
     with (OUTPUT_DIR / "removed_rows.csv").open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(("source_file", "csv_line", "instance_id", "reason", "details"))

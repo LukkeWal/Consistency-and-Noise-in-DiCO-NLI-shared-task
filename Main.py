@@ -15,7 +15,7 @@ import numpy as np
 os.environ.setdefault("USE_TF", "0")
 
 from DataHandler import read_transform_dico
-from EncoderTraining import MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
+from EncoderTraining import CONSISTENCY_MODES, MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
 from Evaluator import append_result, evaluate, load_saved_model, print_report
 
 # Run i (counting from 0) uses seed BASE_SEED + i.
@@ -106,8 +106,12 @@ def main():
                         help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
     parser.add_argument("--consistency-weight", type=float, default=0.0,
                         help="Weight of the directional consistency loss (requires --pair-batches)")
-    parser.add_argument("--consistency-mode", choices=("cumulative", "percentage"), default="cumulative",
-                        help="Combine CE and JSD cumulatively (default) or as a weighted percentage")
+    parser.add_argument("--consistency-mode", choices=CONSISTENCY_MODES, default="paired",
+                        help="Average over pairs and singles (default), or use a legacy objective (cumulative or percentage)")
+    parser.add_argument("--consistency-schedule", choices=("fixed", "linear"), default="fixed",
+                        help="Keep lambda fixed or increase it linearly from zero to --consistency-weight")
+    parser.add_argument("--no-negative-jsd", action="store_true",
+                        help="Keep both CE terms but skip NEGATIVE_OTHER pairs in the paired JSD loss")
     parser.add_argument("--decompose", action="store_true",
                         help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -129,6 +133,8 @@ def main():
                         help="Train on a fixed random subset of N training rows (for quick tests only)")
     args = parser.parse_args()
     pair_batches = args.pair_batch_layout is not None
+    if args.no_negative_jsd and (not pair_batches or args.consistency_mode != "paired" or args.decompose):
+        parser.error("--no-negative-jsd requires four-class paired training with --pair-batches")
     if args.num_seeds < 1:
         parser.error("--num-seeds must be at least 1")
     if args.tune_trials < 0:
@@ -144,6 +150,8 @@ def main():
         parser.error("--consistency-weight must be finite and nonnegative")
     if args.consistency_mode == "percentage" and args.consistency_weight > 1:
         parser.error("--consistency-weight must be between 0 and 1 in percentage mode")
+    if args.consistency_schedule == "linear" and (args.consistency_mode != "paired" or not pair_batches):
+        parser.error("Linear scheduling requires paired mode and --pair-batches")
     if args.consistency_weight and not pair_batches:
         parser.error("--consistency-weight requires --pair-batches")
     if pair_batches and args.batch_size < 2 and not args.tune_trials:
@@ -193,6 +201,8 @@ def main():
                                 deterministic=args.deterministic, train_limit=args.train_limit,
                                 warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
                                 consistency_weight=args.consistency_weight, consistency_mode=args.consistency_mode,
+                                consistency_schedule=args.consistency_schedule,
+                                exclude_negative_jsd=args.no_negative_jsd,
                                 pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
         trials = []
         if args.tune_trials:
