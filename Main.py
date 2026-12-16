@@ -99,6 +99,11 @@ def main():
     mode.add_argument("--model", choices=MODEL_IDS, help="Train and evaluate a model")
     mode.add_argument("--evaluate-saved", type=int, metavar="ID", help="Evaluate the saved model for a result ID")
     parser.add_argument("--save", action="store_true", help="Save the trained model and tokenizer in saved_models")
+    parser.add_argument("--output-dir", type=Path, metavar="DIR",
+                        help="Write results.csv, saved_models/ and tuning_runs/ here instead of the project folder "
+                             "(use one directory per parallel job)")
+    parser.add_argument("--run-tag", default=os.environ.get("RUN_TAG", ""),
+                        help="Free-text label stored with each result, e.g. the cluster job ID (default: $RUN_TAG)")
     parser.add_argument("--epochs", type=float, default=3)
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation weighted F1 improvement (default: 3)")
     parser.add_argument("--batch-size", type=int, default=16)
@@ -150,13 +155,16 @@ def main():
         parser.error("--pair-batches requires --batch-size of at least 2")
     seed_list = [args.seed + i for i in range(args.num_seeds)]
     project_dir = Path(__file__).resolve().parent
+    output_dir = (args.output_dir or project_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results_path = output_dir / "results.csv"
     if args.evaluate_saved is not None:
         if args.save:
             parser.error("--save cannot be used with --evaluate-saved")
         if (args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED
                 or args.train_limit is not None or pair_batches or args.decompose):
             parser.error("Training options cannot be used with --evaluate-saved")
-        paths = list((project_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
+        paths = list((output_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
         if len(paths) != 1 or not paths[0].is_dir():
             parser.error(f"No unique saved model found for result ID {args.evaluate_saved}")
         model, tokenizer, settings = load_saved_model(paths[0])
@@ -212,21 +220,22 @@ def main():
         report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size,
                           decompose=config.decompose)
         # All runs from one call share the first run's ID as group_id.
-        result_id = append_result(report, asdict(config), loss_history, best_epoch, group_id=group_id)
+        result_id = append_result(report, {**asdict(config), "run_tag": args.run_tag}, loss_history, best_epoch,
+                                  path=results_path, group_id=group_id)
         group_id = group_id or result_id
-        print(f"Saved result {result_id} (group {group_id}, seed {seed}) to results.csv")
+        print(f"Saved result {result_id} (group {group_id}, seed {seed}) to {results_path}")
         runs.append({"id": result_id, "seed": seed, "weighted_f1": report.weighted_f1,
                      "soft_cons": report.soft_cons, "hard_cons": report.hard_cons,
                      "accuracy": report.classification.accuracy})
         if args.save:
-            target = project_dir / "saved_models" / f"{result_id}_{args.model}_seed{seed}"
+            target = output_dir / "saved_models" / f"{result_id}_{args.model}_seed{seed}"
             target.mkdir(parents=True, exist_ok=False)
             model.save_pretrained(target)
             tokenizer.save_pretrained(target)
             (target / "training_config.json").write_text(json.dumps(asdict(config), indent=2), encoding="utf-8")
             print(f"Saved model to {target}")
             if trials:
-                saved_log_path = project_dir / "tuning_runs" / f"{target.name}.csv"
+                saved_log_path = output_dir / "tuning_runs" / f"{target.name}.csv"
                 save_trial_losses(saved_log_path, trials)
                 print(f"Saved trial validation losses to {saved_log_path}")
         # Free GPU memory before the next seed loads a fresh model.

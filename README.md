@@ -103,3 +103,27 @@ python Main.py --model bert-base-uncased --decompose --pair-batches mixed --cons
 ```
 
 Decomposition also works with paired batching, consistency loss, Hyperband, and saved-model evaluation. For the consistency loss, the two binary probabilities are combined into a four-label distribution by multiplying the directional probabilities. With dropout during training, repeated predictions for reverse pairs can differ, so the penalty can encourage stability across those passes. At inference, reversed predictions are symmetric, but the official soft consistency score does not count negative/other predictions as consistent. Decomposition roughly doubles the encoder work per example.
+
+
+## Running on Habrok
+Assumes main is ready for usage on habrok:
+1. Ssh into Habrok and setup git tokens.
+2. Clone the repo: 
+    - `git clone git@github.com:LukkeWal/Consistency-and-Noise-in-DiCO-NLI-shared-task.git`
+    - `cd Consistency-and-Noise-in-DiCO-NLI-shared-task`
+3. run the setup:
+    - `bash habrok/setup_env.sh`
+4. Finalize setup file:
+    - models to test, hyperparameters, etc.
+5. run test batch:
+    - `sbatch --array=1-6 --time=00:30:00 habrok/run_array.sh habrok/setups_pilot.txt`
+6. Wait until done (check with `squeue --me`)
+7. Get jobinfo:
+    - `jobinfo <jobid>_1`, for 1 to 6.
+    - Get wall time and max memory
+8. final run
+    - `sbatch --array=<X> --time=<T> --mem=<M> habrok/run_array.sh habrok/setup_example.txt`
+    - where:
+        - <X>: 1-$(grep -c habrok/setup_example.txt)%<NUM_GPUS>
+            - <NUM_GPUS>: maximum active number of GPUs at once. Affects fair-share priority on habrok.
+        - <T>/<M>: calculate with jobinfo results.

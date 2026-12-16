@@ -1,0 +1,6 @@
+--model deberta-v3-base --epochs 1 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
+--model deberta-v3-base --epochs 2 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
+--model modernbert-base --epochs 1 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
+--model modernbert-base --epochs 2 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
+--model bert-base-uncased --epochs 1 --batch-size 8 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 1
+--model bert-base-uncased --epochs 2 --batch-size 8 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 1
