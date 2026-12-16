@@ -6,16 +6,10 @@ Run preprocessing to clean data and create a reproducible train/validation split
 python PreProcessing.py
 ```
 
-By default, the training set contains 2,329 examples. Running python PreProcessing.py --reverse-negative adds the reversed version of each NEGATIVE_OTHER example, 
-assuming that the label stays the same when swapping the inputs. This increases the training set to 2,700 examples. The validation and dev sets remain unchanged.
-
-To switch back to the original training set, 
-run python PreProcessing.py --no-reverse-negative or leave out the flag.
-
-```bash
-python PreProcessing.py --reverse-negative
-python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 1.2 --loss_function kld
-```
+The cleaned training CSV may contain original and reversed rows. Training ignores rows marked
+`__flipped` or `__reverse_negative` and generates a reverse for every retained original in each batch.
+The optional preprocessing flag `--reverse-negative` therefore does not change the examples used in training.
+Validation and dev data are not changed by this training behavior.
 
 Train and evaluate a model (`--save` saves it)<br>
 See all options with `python Main.py --help`. 
@@ -26,81 +20,59 @@ python Main.py --model bert-base-uncased --save
 
 ## Directional consistency training
 
-Run these three configurations with the same encoder, batch size, learning rate, and seed to compare standard fine-tuning, paired batching alone, and consistency training.
+Each training batch starts with original dataset examples. For every example `(A, B)`, training
+creates `(B, A)` and swaps the forward and backward entailment labels; equivalence and
+negative/other retain their labels. This also applies to examples with no reverse row in the CSV.
+For negative/other, the generated label assumes it remains negative/other after reversal.
+
+The training objective is the batch mean of
+`CE(A, B) + CE(B, A) + weight * divergence(A, B)`. Before comparing predictions, the
+forward and backward probabilities of the reversed example are swapped. `--batch-size` counts
+original examples, so the encoder processes twice as many directions per training batch.
+The maximum annealing weight defaults to 100 and may be set to 0 to train with only the two CE terms:
 
 ```bash
-# Standard fine-tuning
-python Main.py --model bert-base-uncased --batch-size 8 --save
-
-# Paired control
-python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --save
-
-# Paired batches with a consistency loss
-python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --save
+python Main.py --model bert-base-uncased --batch-size 8 --annealing-weight 0.5 --save
+python Main.py --model bert-base-uncased --annealing-weight 0.5 --loss-function kld
 ```
 
-`--pair-batches` keeps `(A, B)` and `(B, A)` in the same training batch when they share a source pair ID and their texts are reversed. Use a batch size of at least 2. Unpaired examples still contribute to the classification loss.
+`--loss-function jsd` selects Jensen-Shannon divergence (the default); `kld` selects
+KL(original || aligned reverse). The two penalties have different scales.
 
-`--pair-batches mixed` spreads unpaired examples across batches with reverse pairs when space allows. Use `--pair-batches grouped` to reproduce the original layout. Passing `--pair-batches` without a value uses `mixed`.
+The consistency weight ramps up with `--annealing-type linear` (default) or `gaussian`.
+`--annealing-reference-epochs` is the baseline's best validation-F1 checkpoint epoch (default 3).
+The ramp lasts `ceil(annealing_warmup_ratio * reference_epochs * ceil(N / batch_size))`
+optimizer steps, where N is the number of retained original training examples. The ratio
+`--annealing-warmup-ratio` defaults to 1 and must be between 0 and 1; at 0, the maximum
+weight applies immediately. Linear starts at zero; Gaussian starts at `exp(-5)` times
+its maximum. Step counting starts at zero, and the maximum applies from step T onward.
+Gradient accumulation is fixed at 1. Annealing currently supports single-device training.
+The learning-rate option `--warmup-ratio` is separate. During Hyperband, ramp steps are
+recalculated for each trial's batch size. Results save the schedule settings, ramp duration,
+and the average applied weight per epoch.
 
-`--pair-batches stratified` groups reverse pairs by their two labels, regardless of order.
-It shuffles each group and distributes the pairs across batches in turn.
-Singles are grouped by label and fill the remaining slots. Each training row is
-used once per epoch. Small batches may omit some labels.
+`--batch-type stratified` (the default) spreads examples by label across batches;
+`--batch-type random` shuffles original examples into batches. The reverse of each example
+is generated regardless of this option.
 
-This adapts [Zhao and Zhang (2014), section 3](https://arxiv.org/pdf/1405.3080)
-to DiCo-NLI. We use label groups and preserve whole pairs. The paper also
-describes clustering within classes and weighting samples by stratum.
-
-```bash
-python Main.py --model bert-base-uncased --batch-size 16 --pair-batches stratified --consistency-weight 1.2
-```
-
-The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
-
-With `--pair-batches`, the default `paired` mode adds the cross-entropy (CE) of both directions and a consistency penalty for each pair. The model swaps the forward and backward probabilities of the reversed example before comparing predictions. All complete pairs contribute, including reversed `NEGATIVE_OTHER` pairs. Singles contribute one CE term.
-
-In paired mode the total is divided by the number of pairs plus singles. Even at zero weight, this can scale CE differently from the standard baseline.
-
-Choose the penalty with `--loss_function`:
-- `jsd` (default) uses Jensen-Shannon divergence.
-- `kld` uses directional KL(P || Q) once per pair, following Equation (2) in *Striking a Balance*. P is the original prediction and Q is the label-aligned prediction for the flipped or generated reverse. Instance IDs determine the direction even when the batch is shuffled. Untagged pairs use source order.
-
-Use a positive `--consistency-weight` to include the penalty in training. Tune it separately for each function because KL is unbounded.
-
-There are two options for --consistency-schedule:
-- fixed (default) keeps lambda constant throughout training.
-- linear gradually increases lambda from zero to the specified weight during training. If training stops early, lambda might not reach its final value.
-For example, to gradually increase lambda from 0 to 0.5:
-```bash
-python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 0.5 --consistency-schedule linear
-```
-Training logs show `train_ce`, the raw mean penalty per pair (`train_jsd` or `train_kld`) and its weighted contribution (`train_weighted_jsd` or `train_weighted_kld`). Validation uses CE alone and always reports `val_jsd` for comparison across runs.
-
-The previous loss functions are still available through --consistency-mode:
-- cumulative calculates CE + weight * penalty, where CE and the penalty are averaged separately.
-- percentage calculates (1 - weight) * CE + weight * penalty, where the weight must be between 0 and 1.
-
-```bash
-python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --consistency-mode percentage --save
-```
-
-`--consistency-weight` defaults to `0`. A positive weight requires `--pair-batches` and adds a penalty when predicted label probabilities disagree after swapping forward and backward entailment for the reversed input. The value `0.5` is an example. Checkpoint selection uses weighted F1 on `data/val.csv`. The model predicts each input order independently on `data/dev.csv`, where we report weighted F1, soft consistency, and hard consistency.
+Training logs include CE and divergence components. Validation uses CE on the original validation
+rows and reports JSD for reverse pairs present in that data. Checkpoint selection uses validation
+weighted F1. Development evaluation uses the original development rows.
 
 ## Hyperparameter tuning
 
-Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and validation loss on `data/val.csv` for pruning and selection; within each training run, checkpoint selection and early stopping use validation weighted F1. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.
+Tune learning rate, batch size, weight decay and warmup ratio for one encoder with Optuna Hyperband. The tuned values override `--batch-size`, `--learning-rate`, `--weight-decay` and `--warmup-ratio`. Trials use epochs as their budget and the best validation loss so far on `data/val.csv` for pruning and selection; within each training run, checkpoint selection and early stopping use validation weighted F1. The model is trained again with the selected parameters and then evaluated on `data/dev.csv`.
 
 ```bash
 python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --save
 ```
-To tune a model with paired batches and a consistency loss, add the same options to the tuning command:
+To tune a model with stratified batches and a consistency loss, add the same options to the tuning command:
 
 ```bash
-python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --pair-batches mixed --consistency-weight 0.5 --save
+python Main.py --model bert-base-uncased --epochs 10 --tune-trials 30 --batch-type stratified --annealing-weight 0.5 --save
 ```
 
-Hyperband tunes the four parameters listed above; the consistency weight and batch layout stay fixed for the run. With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the trial parameters, status, and validation loss and JSD per epoch. The CSV shares the result ID, model name, and seed of the saved model.
+Hyperband tunes the four parameters listed above; the annealing settings and batch type stay fixed for the run. With `--save`, a tuning run also writes a CSV in `tuning_runs/` with the trial parameters, status, and validation loss and JSD per epoch. The CSV shares the result ID, model name, and seed of the saved model.
 
 For a quick test that the pipeline works, train on a small fixed subset of the training data with `--train-limit`
 (the limit is recorded in `results.csv`, so test runs are not mistaken for real ones):
@@ -109,7 +81,7 @@ For a quick test that the pipeline works, train on a small fixed subset of the t
 python Main.py --model bert-base-uncased --train-limit 20 --epochs 1 --num-seeds 2
 ```
 
-The subset is selected by row, so a small limit can separate reverse pairs. A positive consistency weight requires at least one complete reverse pair in the selected subset.
+The subset is selected from retained original rows before their reversals are generated.
 
 Evaluate a saved model by result ID:
 
@@ -142,7 +114,7 @@ Use `--decompose` to train one binary classifier on both directions of each pair
 
 ```bash
 python Main.py --model bert-base-uncased --decompose --save
-python Main.py --model bert-base-uncased --decompose --pair-batches mixed --consistency-weight 0.5 --tune-trials 30 --epochs 10 --save
+python Main.py --model bert-base-uncased --decompose --batch-type random --annealing-weight 0.5 --tune-trials 30 --epochs 10 --save
 ```
 
-Decomposition also works with paired batching, consistency loss, Hyperband, and saved-model evaluation. For the consistency loss, the two binary probabilities are combined into a four-label distribution by multiplying the directional probabilities. With dropout during training, repeated predictions for reverse pairs can differ, so the penalty can encourage stability across those passes. At inference, reversed predictions are symmetric, but the official soft consistency score does not count negative/other predictions as consistent. Decomposition roughly doubles the encoder work per example.
+Decomposition also works with stratified batching, consistency loss, Hyperband, and saved-model evaluation. For the consistency loss, the two binary probabilities are combined into a four-label distribution by multiplying the directional probabilities. With dropout during training, repeated predictions for reverse pairs can differ, so the penalty can encourage stability across those passes. At inference, reversed predictions are symmetric, but the official soft consistency score does not count negative/other predictions as consistent. Decomposition evaluates both binary directions for each generated input order.

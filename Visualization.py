@@ -33,7 +33,7 @@ def plot_loss_components(data, result_id, weight, mode="cumulative", loss_functi
     ax.plot(epochs, weighted_ce, marker="o", label="Weighted cross-entropy")
     ax.plot(epochs, [entry["train_loss"] for entry in data], marker="o", label="Total training loss")
     ax.plot(epochs, [entry["val_loss"] for entry in data], marker="o", label="Total validation loss")
-    ax.set(xlabel="Epoch", ylabel="Loss", title=f"Loss components ? result {result_id} ({mode}, weight {weight:g})")
+    ax.set(xlabel="Epoch", ylabel="Loss", title=f"Loss components - result {result_id} (maximum weight {weight:g})")
     ax.set_xticks(epochs)
     ax.set_ylim(bottom=0)
     ax.grid(True, alpha=0.3)
@@ -60,7 +60,7 @@ def create_plot(result_id, plot):
         ax.grid(True, alpha=0.3)
         ax.legend()
     elif plot in ("loss-jsd", "loss-components"):
-        fig = plot_loss_components(data, result_id, float(row.get("consistency_weight") or 0),
+        fig = plot_loss_components(data, result_id, float(row.get("annealing_weight") or row.get("annealment_weight") or row.get("consistency_weight") or 0),
                                    row.get("consistency_mode") or "cumulative", row.get("loss_function") or "jsd")
     else:
         matrix = [[data[actual][predicted] for predicted in LABELS] for actual in LABELS]
