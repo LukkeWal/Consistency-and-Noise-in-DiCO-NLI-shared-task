@@ -15,7 +15,7 @@ import numpy as np
 os.environ.setdefault("USE_TF", "0")
 
 from DataHandler import read_transform_dico
-from EncoderTraining import CONSISTENCY_MODES, MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
+from EncoderTraining import CONSISTENCY_MODES, LOSS_FUNCTIONS, MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
 from Evaluator import append_result, evaluate, load_saved_model, print_report
 
 # Run i (counting from 0) uses seed BASE_SEED + i.
@@ -31,10 +31,10 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
-def print_loss_history(loss_history, weight, mode):
-    """Print loss next to JSD per epoch, to help choose the consistency weight by hand."""
-    columns = ("train_loss", "train_ce", "train_weighted_ce", "train_jsd", "train_weighted_jsd", "val_loss", "val_jsd")
-    print(f"\nLoss and JSD per epoch (mode {mode}, consistency weight {weight:g}; train_loss = train_weighted_ce + train_weighted_jsd)")
+def print_loss_history(loss_history, weight, mode, loss_function):
+    """Print loss components per epoch, to help choose the consistency weight by hand."""
+    columns = ("train_loss", "train_ce", "train_weighted_ce", f"train_{loss_function}", f"train_weighted_{loss_function}", "val_loss", "val_jsd")
+    print(f"\nLoss and {loss_function.upper()} per epoch (mode {mode}, consistency weight {weight:g}; train_loss = train_weighted_ce + train_weighted_{loss_function})")
     print(f"{'epoch':>5} " + " ".join(f"{name:>18}" for name in columns))
     for row in loss_history:
         values = ("-" if row[name] is None else f"{row[name]:.4f}" for name in columns)
@@ -45,7 +45,7 @@ TUNED_PARAMS = ("learning_rate", "batch_size", "weight_decay", "warmup_ratio")
 
 
 def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None,
-                         val_pair_ids=None):
+                         val_pair_ids=None, instance_ids=None):
     """Select hyperparameters with the lowest validation loss."""
     import optuna
 
@@ -59,7 +59,7 @@ def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials,
         )
         model, tokenizer, loss_history, _ = train_encoder(
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial, pair_ids=pair_ids,
-            val_pair_ids=val_pair_ids,
+            val_pair_ids=val_pair_ids, instance_ids=instance_ids,
         )
         del model, tokenizer
         return min(row["val_loss"] for row in loss_history)
@@ -110,8 +110,8 @@ def main():
                         help="Average over pairs and singles (default), or use a legacy objective (cumulative or percentage)")
     parser.add_argument("--consistency-schedule", choices=("fixed", "linear"), default="fixed",
                         help="Keep lambda fixed or increase it linearly from zero to --consistency-weight")
-    parser.add_argument("--no-negative-jsd", action="store_true",
-                        help="Keep both CE terms but skip NEGATIVE_OTHER pairs in the paired JSD loss")
+    parser.add_argument("--loss_function", choices=LOSS_FUNCTIONS, default="jsd", type=str.lower,
+                        help="Consistency penalty for reverse pairs: Jensen-Shannon (default) or directional KL")
     parser.add_argument("--decompose", action="store_true",
                         help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
@@ -133,8 +133,8 @@ def main():
                         help="Train on a fixed random subset of N training rows (for quick tests only)")
     args = parser.parse_args()
     pair_batches = args.pair_batch_layout is not None
-    if args.no_negative_jsd and (not pair_batches or args.consistency_mode != "paired" or args.decompose):
-        parser.error("--no-negative-jsd requires four-class paired training with --pair-batches")
+    if args.loss_function == "kld" and not pair_batches:
+        parser.error("--loss_function kld requires --pair-batches")
     if args.num_seeds < 1:
         parser.error("--num-seeds must be at least 1")
     if args.tune_trials < 0:
@@ -176,13 +176,13 @@ def main():
     if not train_path.is_file():
         parser.error(f"Cleaned training data not found at {train_path}. Run python PreProcessing.py first.")
     training_data = read_transform_dico(train_path, include_pair_ids=pair_batches)
-    _, pairs, labels = training_data[:3]
+    instance_ids, pairs, labels = training_data[:3]
     pair_ids = training_data[3] if pair_batches else None
     if args.train_limit is not None and args.train_limit < len(labels):
         # Same subset for every seed and every call, so test runs stay comparable.
         keep = np.sort(np.random.default_rng(BASE_SEED).choice(len(labels), args.train_limit, replace=False))
         print(f"Training on {args.train_limit} of {len(labels)} training rows (--train-limit)")
-        pairs, labels = pairs[keep], labels[keep]
+        instance_ids, pairs, labels = instance_ids[keep], pairs[keep], labels[keep]
         if pair_ids is not None:
             pair_ids = pair_ids[keep]
     val_path = project_dir / "data/val.csv"
@@ -202,19 +202,19 @@ def main():
                                 warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
                                 consistency_weight=args.consistency_weight, consistency_mode=args.consistency_mode,
                                 consistency_schedule=args.consistency_schedule,
-                                exclude_negative_jsd=args.no_negative_jsd,
+                                loss_function=args.loss_function,
                                 pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
         trials = []
         if args.tune_trials:
             best_params, trials = tune_hyperparameters(
                 pairs, labels, val_pairs, val_labels, config, args.tune_trials, pair_ids=pair_ids,
-                val_pair_ids=val_pair_ids,
+                val_pair_ids=val_pair_ids, instance_ids=instance_ids,
             )
             config = replace(config, **best_params)
         model, tokenizer, loss_history, best_epoch = train_encoder(
-            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids,
+            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids, instance_ids=instance_ids,
         )
-        print_loss_history(loss_history, args.consistency_weight, args.consistency_mode)
+        print_loss_history(loss_history, args.consistency_weight, args.consistency_mode, args.loss_function)
         best_validation = next(row for row in loss_history if row["epoch"] == best_epoch)
         negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
         print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_f1']:.4f} | "

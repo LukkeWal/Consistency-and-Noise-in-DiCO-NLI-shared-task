@@ -87,7 +87,7 @@ def print_report(report):
 
 
 # Columns added after the first results were recorded; older rows keep these blank.
-LATER_COLUMNS = {"patience", "best_epoch", "deterministic", "group_id", "train_limit", "exclude_negative_jsd",
+LATER_COLUMNS = {"patience", "best_epoch", "deterministic", "group_id", "train_limit", "loss_function",
                  "warmup_ratio", "pair_batches", "consistency_weight", "consistency_mode", "consistency_schedule", "pair_batch_layout", "decompose"}
 
 
@@ -105,6 +105,9 @@ def append_result(report, settings, loss_history, best_epoch, path=RESULTS, grou
             reader = csv.DictReader(source)
             old_fields = reader.fieldnames
             rows = list(reader)
+        # Preserve the retired experiment column only in files that already have it.
+        if old_fields and "exclude_negative_jsd" in old_fields:
+            fieldnames.append("exclude_negative_jsd")
         if old_fields != fieldnames:
             # Older runs predate some columns (see LATER_COLUMNS); leave those values blank.
             missing = set(fieldnames) - set(old_fields or [])

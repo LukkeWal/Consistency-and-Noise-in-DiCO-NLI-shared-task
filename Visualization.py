@@ -23,13 +23,13 @@ def read_result(result_id):
     return rows[0]
 
 
-def plot_loss_jsd(data, result_id, weight, mode="cumulative"):
+def plot_loss_components(data, result_id, weight, mode="cumulative", loss_function="jsd"):
     """Plot the training loss contributions alongside total training and validation loss."""
     epochs = [entry["epoch"] for entry in data]
     ce_factor = 1 - weight if mode == "percentage" else 1
     weighted_ce = [entry.get("train_weighted_ce", entry["train_ce"] * ce_factor) for entry in data]
     fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(epochs, [entry["train_weighted_jsd"] for entry in data], marker="o", label="Weighted JSD")
+    ax.plot(epochs, [entry[f"train_weighted_{loss_function}"] for entry in data], marker="o", label=f"Weighted {loss_function.upper()}")
     ax.plot(epochs, weighted_ce, marker="o", label="Weighted cross-entropy")
     ax.plot(epochs, [entry["train_loss"] for entry in data], marker="o", label="Total training loss")
     ax.plot(epochs, [entry["val_loss"] for entry in data], marker="o", label="Total validation loss")
@@ -59,9 +59,9 @@ def create_plot(result_id, plot):
         ax.set_xticks(epochs)
         ax.grid(True, alpha=0.3)
         ax.legend()
-    elif plot == "loss-jsd":
-        fig = plot_loss_jsd(data, result_id, float(row.get("consistency_weight") or 0),
-                            row.get("consistency_mode") or "cumulative")
+    elif plot in ("loss-jsd", "loss-components"):
+        fig = plot_loss_components(data, result_id, float(row.get("consistency_weight") or 0),
+                                   row.get("consistency_mode") or "cumulative", row.get("loss_function") or "jsd")
     else:
         matrix = [[data[actual][predicted] for predicted in LABELS] for actual in LABELS]
         fig, ax = plt.subplots(figsize=(9, 7))
@@ -87,7 +87,7 @@ def create_plot(result_id, plot):
 def main():
     parser = argparse.ArgumentParser(description="Plot a training result from results.csv")
     parser.add_argument("id", type=int, help="Incremental result ID")
-    parser.add_argument("plot", choices=("loss", "loss-jsd", "confusion-matrix"), help="Plot to generate")
+    parser.add_argument("plot", choices=("loss", "loss-components", "loss-jsd", "confusion-matrix"), help="Plot to generate")
     args = parser.parse_args()
     if args.id < 1:
         parser.error("Result ID must be positive")

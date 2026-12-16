@@ -14,7 +14,7 @@ run python PreProcessing.py --no-reverse-negative or leave out the flag.
 
 ```bash
 python PreProcessing.py --reverse-negative
-python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 1.2 --no-negative-jsd
+python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 1.2 --loss_function kld
 ```
 
 Train and evaluate a model (`--save` saves it)<br>
@@ -58,9 +58,15 @@ python Main.py --model bert-base-uncased --batch-size 16 --pair-batches stratifi
 
 The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 
-When using --pair-batches, the default loss function is paired. We calculate the cross-entropy (CE) for both directions of each pair and add the Jensen-Shannon Divergence (JSD) multiplied by lambda. Examples without a reverse pair only contribute to the CE loss.
+With `--pair-batches`, the default `paired` mode adds the cross-entropy (CE) of both directions and a consistency penalty for each pair. The model swaps the forward and backward probabilities of the reversed example before comparing predictions. All complete pairs contribute, including reversed `NEGATIVE_OTHER` pairs. Singles contribute one CE term.
 
-The total loss is divided by the number of pairs and single examples combined. This means that even when lambda is set to zero, the loss is calculated slightly differently from the standard CE baseline.
+In paired mode the total is divided by the number of pairs plus singles. Even at zero weight, this can scale CE differently from the standard baseline.
+
+Choose the penalty with `--loss_function`:
+- `jsd` (default) uses Jensen-Shannon divergence.
+- `kld` uses directional KL(P || Q) once per pair, following Equation (2) in *Striking a Balance*. P is the original prediction and Q is the label-aligned prediction for the flipped or generated reverse. Instance IDs determine the direction even when the batch is shuffled. Untagged pairs use source order.
+
+Use a positive `--consistency-weight` to include the penalty in training. Tune it separately for each function because KL is unbounded.
 
 There are two options for --consistency-schedule:
 - fixed (default) keeps lambda constant throughout training.
@@ -69,11 +75,11 @@ For example, to gradually increase lambda from 0 to 0.5:
 ```bash
 python Main.py --model bert-base-uncased --pair-batches mixed --consistency-weight 0.5 --consistency-schedule linear
 ```
-During training, train_ce and train_weighted_jsd show how much each component contributes to the total loss. train_jsd shows the average JSD per pair before applying the weight. During validation, only CE is used to calculate the loss, and JSD is reported separately.
+Training logs show `train_ce`, the raw mean penalty per pair (`train_jsd` or `train_kld`) and its weighted contribution (`train_weighted_jsd` or `train_weighted_kld`). Validation uses CE alone and always reports `val_jsd` for comparison across runs.
 
 The previous loss functions are still available through --consistency-mode:
-- cumulative calculates CE + weight * JSD, where CE and JSD are averaged separately.
-- percentage calculates (1 - weight) * CE + weight * JSD, where the weight must be between 0 and 1.
+- cumulative calculates CE + weight * penalty, where CE and the penalty are averaged separately.
+- percentage calculates (1 - weight) * CE + weight * penalty, where the weight must be between 0 and 1.
 
 ```bash
 python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --consistency-weight 0.5 --consistency-mode percentage --save
@@ -113,11 +119,11 @@ python Main.py --evaluate-saved 1
 
 The model is evaluated and, with `--save`, exported.
 
-Training results, settings, and metrics are saved in `results.csv`. The `loss-jsd` plot shows weighted training JSD, weighted training cross-entropy, total training loss, and validation loss (unweighted cross-entropy). Create plots by result ID:
+Training results, settings, and metrics are saved in `results.csv`. The `loss-components` plot shows the weighted training penalty, weighted training cross-entropy, total training loss, and validation loss (unweighted cross-entropy). Create plots by result ID:
 
 ```bash
 python Visualization.py 1 loss
-python Visualization.py 1 loss-jsd
+python Visualization.py 1 loss-components
 python Visualization.py 1 confusion-matrix
 ```
 
