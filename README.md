@@ -124,6 +124,6 @@ Assumes main is ready for usage on habrok:
 8. final run
     - `sbatch --array=<X> --time=<T> --mem=<M> habrok/run_array.sh habrok/setup_example.txt`
     - where:
-        - <X>: 1-$(grep -c habrok/setup_example.txt)%<NUM_GPUS>
-            - <NUM_GPUS>: maximum active number of GPUs at once. Affects fair-share priority on habrok.
-        - <T>/<M>: calculate with jobinfo results.
+        - `<X>`: 1-$(grep -c habrok/setup_example.txt)%<NUM_GPUS>
+            - `<NUM_GPUS>`: maximum active number of GPUs at once. Affects fair-share priority on habrok.
+        - `<T>`/`<M>`: calculate with jobinfo results.
