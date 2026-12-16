@@ -41,7 +41,20 @@ python Main.py --model bert-base-uncased --batch-size 8 --pair-batches mixed --c
 
 `--pair-batches` keeps `(A, B)` and `(B, A)` in the same training batch when they share a source pair ID and their texts are reversed. Use a batch size of at least 2. Unpaired examples still contribute to the classification loss.
 
-`--pair-batches mixed` spreads unpaired examples across batches with reverse pairs when space allows. Use `--pair-batches grouped` to reproduce the original layout. Passing `--pair-batches` without a value uses `mixed`. To compare the layouts, leave the consistency weight at zero and use the same seed and training settings.
+`--pair-batches mixed` spreads unpaired examples across batches with reverse pairs when space allows. Use `--pair-batches grouped` to reproduce the original layout. Passing `--pair-batches` without a value uses `mixed`.
+
+`--pair-batches stratified` groups reverse pairs by their two labels, regardless of order.
+It shuffles each group and distributes the pairs across batches in turn.
+Singles are grouped by label and fill the remaining slots. Each training row is
+used once per epoch. Small batches may omit some labels.
+
+This adapts [Zhao and Zhang (2014), section 3](https://arxiv.org/pdf/1405.3080)
+to DiCo-NLI. We use label groups and preserve whole pairs. The paper also
+describes clustering within classes and weighting samples by stratum.
+
+```bash
+python Main.py --model bert-base-uncased --batch-size 16 --pair-batches stratified --consistency-weight 1.2
+```
 
 The terminal shows validation weighted F1 and `NEGATIVE_OTHER` precision, recall, and F1 at the selected checkpoint. The `loss_history` field in `results.csv` includes those validation metrics for every label at every epoch.
 

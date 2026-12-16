@@ -30,7 +30,7 @@ REVERSE_LABEL_IDS = [
     for label in LABELS
 ]
 CONSISTENCY_MODES = ("paired", "cumulative", "percentage")
-PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
+PAIR_BATCH_LAYOUTS = ("mixed", "grouped", "stratified")
 
 
 def pair_jsd(logits, positions):
@@ -210,7 +210,10 @@ def find_reverse_pairs(pairs, pair_ids):
 class ReversePairBatchSampler:
     """Shuffle complete pairs and single examples while keeping partners together."""
 
-    def __init__(self, pairs, singles, batch_size, seed, layout="mixed"):
+    def __init__(self, pairs, singles, batch_size, seed, layout="mixed", *, labels=None):
+        if layout == "stratified" and labels is None:
+            raise ValueError("Stratified batches require training labels")
+        self.labels = labels
         self.pairs, self.singles = pairs, singles
         self.batch_size, self.seed = batch_size, seed
         self.layout = layout
@@ -224,8 +227,19 @@ class ReversePairBatchSampler:
         rng = np.random.default_rng(self.seed + self.epoch)
         pairs = [self.pairs[index] for index in rng.permutation(len(self.pairs))]
         singles = [self.singles[index] for index in rng.permutation(len(self.singles))]
-        batches = self.mixed_batches(pairs, singles) if self.layout == "mixed" else self.grouped_batches(pairs, singles)
+        if self.layout == "stratified":
+            # Stable sorting preserves the shuffle within each stratum. A single
+            # round-robin pass spreads each pair type across batches, carrying
+            # the offset forward so remainders do not fill the same batches.
+            pairs.sort(key=lambda pair: tuple(sorted(self.labels[i] for i in pair)))
+            singles.sort(key=lambda i: self.labels[i])
+        if self.layout == "grouped":
+            batches = self.grouped_batches(pairs, singles)
+        else:
+            batches = self.mixed_batches(pairs, singles)
         for index in rng.permutation(len(batches)):
+            if self.layout == "stratified":
+                rng.shuffle(batches[index])
             yield batches[index]
 
     def mixed_batches(self, pairs, singles):
@@ -252,7 +266,7 @@ class ReversePairBatchSampler:
 
     def __len__(self):
         pair_batches = math.ceil(len(self.pairs) / (self.batch_size // 2))
-        if self.layout == "mixed":
+        if self.layout in ("mixed", "stratified"):
             examples = 2 * len(self.pairs) + len(self.singles)
             return max(pair_batches, math.ceil(examples / self.batch_size))
         vacancies = pair_batches * self.batch_size - 2 * len(self.pairs)
@@ -456,6 +470,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         if config.pair_batches:
             batch_sampler = ReversePairBatchSampler(
                 reverse_pairs, singles, config.batch_size, config.seed, config.pair_batch_layout,
+                labels=labels,
             )
         if config.decompose:
             trainer = DecomposedTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,

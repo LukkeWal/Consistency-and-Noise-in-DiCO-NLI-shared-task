@@ -103,7 +103,7 @@ def main():
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation weighted F1 improvement (default: 3)")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--pair-batches", dest="pair_batch_layout", nargs="?", const="mixed", choices=PAIR_BATCH_LAYOUTS,
-                        help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
+                        help="Keep reverse pairs together. Stratified spreads pair types and singles by label. Default: mixed")
     parser.add_argument("--consistency-weight", type=float, default=0.0,
                         help="Weight of the directional consistency loss (requires --pair-batches)")
     parser.add_argument("--consistency-mode", choices=CONSISTENCY_MODES, default="paired",
