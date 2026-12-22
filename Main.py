@@ -15,7 +15,7 @@ import numpy as np
 os.environ.setdefault("USE_TF", "0")
 
 from DataHandler import read_transform_dico
-from EncoderTraining import MODEL_IDS, PAIR_BATCH_LAYOUTS, TrainingConfig, train_encoder
+from EncoderTraining import LOSS_FUNCTIONS, MODEL_IDS, BATCH_TYPES, TrainingConfig, train_encoder, original_training_indices, annealing_warmup_steps
 from Evaluator import append_result, evaluate, load_saved_model, print_report
 
 # Run i (counting from 0) uses seed BASE_SEED + i.
@@ -31,10 +31,10 @@ def print_seed_summary(runs):
     for name, func in (("mean", statistics.mean), ("std", statistics.stdev)):
         print(f"{name:>11} " + " ".join(f"{func([run[m] for run in runs]):>11.4f}" for m in SUMMARY_METRICS))
 
-def print_loss_history(loss_history, weight, mode):
-    """Print loss next to JSD per epoch, to help choose the consistency weight by hand."""
-    columns = ("train_loss", "train_ce", "train_weighted_ce", "train_jsd", "train_weighted_jsd", "val_loss", "val_jsd")
-    print(f"\nLoss and JSD per epoch (mode {mode}, consistency weight {weight:g}; train_loss = train_weighted_ce + train_weighted_jsd)")
+def print_loss_history(loss_history, weight, loss_function):
+    """Print loss components per epoch, to help choose the consistency weight by hand."""
+    columns = ("train_loss", "train_ce", "train_weighted_ce", "annealing_weight", f"train_{loss_function}", f"train_weighted_{loss_function}", "val_loss", "val_jsd")
+    print(f"\nLoss and {loss_function.upper()} per epoch (maximum annealing weight {weight:g}; train_loss = train_weighted_ce + train_weighted_{loss_function})")
     print(f"{'epoch':>5} " + " ".join(f"{name:>18}" for name in columns))
     for row in loss_history:
         values = ("-" if row[name] is None else f"{row[name]:.4f}" for name in columns)
@@ -45,7 +45,7 @@ TUNED_PARAMS = ("learning_rate", "batch_size", "weight_decay", "warmup_ratio")
 
 
 def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials, *, pair_ids=None,
-                         val_pair_ids=None):
+                         val_pair_ids=None, instance_ids=None):
     """Select hyperparameters with the lowest validation loss."""
     import optuna
 
@@ -59,7 +59,7 @@ def tune_hyperparameters(pairs, labels, val_pairs, val_labels, config, n_trials,
         )
         model, tokenizer, loss_history, _ = train_encoder(
             pairs, labels, val_pairs, val_labels, trial_config, trial=trial, pair_ids=pair_ids,
-            val_pair_ids=val_pair_ids,
+            val_pair_ids=val_pair_ids, instance_ids=instance_ids,
         )
         del model, tokenizer
         return min(row["val_loss"] for row in loss_history)
@@ -89,8 +89,10 @@ def save_trial_losses(path, trials):
         for trial in trials:
             params = [trial.params[name] for name in TUNED_PARAMS]
             val_jsd = trial.user_attrs.get("val_jsd", {})
-            for epoch, val_loss in sorted(trial.intermediate_values.items()):
-                writer.writerow([trial.number, *params, trial.state.name, epoch, val_loss, val_jsd.get(epoch, "")])
+            val_loss_by_epoch = trial.user_attrs.get("val_loss", trial.intermediate_values)
+            for epoch, val_loss in sorted(val_loss_by_epoch.items(), key=lambda item: int(item[0])):
+                writer.writerow([trial.number, *params, trial.state.name, int(epoch), val_loss,
+                                 val_jsd.get(str(epoch), val_jsd.get(int(epoch), ""))])
 
 
 def main():
@@ -107,19 +109,23 @@ def main():
     parser.add_argument("--epochs", type=float, default=3)
     parser.add_argument("--patience", type=int, default=3, help="Stop after this many epochs without validation weighted F1 improvement (default: 3)")
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--pair-batches", dest="pair_batch_layout", nargs="?", const="mixed", choices=PAIR_BATCH_LAYOUTS,
-                        help="Keep reversed pairs together using mixed (default when enabled) or grouped batches")
-    parser.add_argument("--consistency-weight", type=float, default=0.0,
-                        help="Weight of the directional consistency loss (requires --pair-batches)")
-    parser.add_argument("--consistency-mode", choices=("cumulative", "percentage"), default="cumulative",
-                        help="Combine CE and JSD cumulatively (default) or as a weighted percentage")
+    parser.add_argument("--batch-type", choices=BATCH_TYPES, default="stratified",
+                        help="Randomly shuffle examples or spread labels across batches (default: stratified)")
+    parser.add_argument("--annealing-reference-epochs", type=float, default=3,
+                        help="Baseline best validation-F1 epoch (default: 3)")
+    parser.add_argument("--annealing-weight", type=float, default=100.0,
+                        help="Maximum nonnegative consistency weight (default: 100)")
+    parser.add_argument("--annealing-type", choices=("linear", "gaussian"), default="linear")
+    parser.add_argument("--annealing-warmup-ratio", type=float, default=1.0,
+                        help="Fraction of reference training duration used for annealing (default: 1)")
+    parser.add_argument("--loss-function", choices=LOSS_FUNCTIONS, default="jsd", type=str.lower,
+                        help="Consistency penalty for reverse pairs: Jensen-Shannon (default) or directional KL")
     parser.add_argument("--decompose", action="store_true",
                         help="Train a binary entailment classifier in both directions")
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--tune-trials", type=int, metavar="N", default=0,
                         help="Tune learning rate, batch size, weight decay and warmup with N Optuna Hyperband trials")
     parser.add_argument("--max-length", type=int, default=128)
-    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--warmup-ratio", type=float, default=0.0,
                         help="Fraction of training steps for linear learning-rate warmup (default: 0)")
@@ -133,7 +139,6 @@ def main():
     parser.add_argument("--train-limit", type=int, metavar="N",
                         help="Train on a fixed random subset of N training rows (for quick tests only)")
     args = parser.parse_args()
-    pair_batches = args.pair_batch_layout is not None
     if args.num_seeds < 1:
         parser.error("--num-seeds must be at least 1")
     if args.tune_trials < 0:
@@ -145,14 +150,12 @@ def main():
             parser.error("--tune-trials requires a positive integer --epochs")
     if args.train_limit is not None and args.train_limit < 1:
         parser.error("--train-limit must be at least 1")
-    if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
-        parser.error("--consistency-weight must be finite and nonnegative")
-    if args.consistency_mode == "percentage" and args.consistency_weight > 1:
-        parser.error("--consistency-weight must be between 0 and 1 in percentage mode")
-    if args.consistency_weight and not pair_batches:
-        parser.error("--consistency-weight requires --pair-batches")
-    if pair_batches and args.batch_size < 2 and not args.tune_trials:
-        parser.error("--pair-batches requires --batch-size of at least 2")
+    if not math.isfinite(args.annealing_weight) or args.annealing_weight < 0:
+        parser.error("--annealing-weight must be finite and nonnegative")
+    if not math.isfinite(args.annealing_reference_epochs) or args.annealing_reference_epochs <= 0:
+        parser.error("--annealing-reference-epochs must be finite and positive")
+    if not math.isfinite(args.annealing_warmup_ratio) or not 0 <= args.annealing_warmup_ratio <= 1:
+        parser.error("--annealing-warmup-ratio must be between 0 and 1")
     seed_list = [args.seed + i for i in range(args.num_seeds)]
     project_dir = Path(__file__).resolve().parent
     output_dir = (args.output_dir or project_dir).resolve()
@@ -162,7 +165,7 @@ def main():
         if args.save:
             parser.error("--save cannot be used with --evaluate-saved")
         if (args.num_seeds != 1 or args.deterministic or args.seed != BASE_SEED
-                or args.train_limit is not None or pair_batches or args.decompose):
+                or args.train_limit is not None or args.batch_type != "stratified" or args.decompose):
             parser.error("Training options cannot be used with --evaluate-saved")
         paths = list((output_dir / "saved_models").glob(f"{args.evaluate_saved}_*"))
         if len(paths) != 1 or not paths[0].is_dir():
@@ -175,14 +178,16 @@ def main():
     train_path = project_dir / "data/train.csv"
     if not train_path.is_file():
         parser.error(f"Cleaned training data not found at {train_path}. Run python PreProcessing.py first.")
-    training_data = read_transform_dico(train_path, include_pair_ids=pair_batches)
-    _, pairs, labels = training_data[:3]
-    pair_ids = training_data[3] if pair_batches else None
+    training_data = read_transform_dico(train_path, include_pair_ids=True)
+    instance_ids, pairs, labels = training_data[:3]
+    pair_ids = training_data[3]
+    keep = original_training_indices(pairs, instance_ids, pair_ids)
+    instance_ids, pairs, labels, pair_ids = (array[keep] for array in (instance_ids, pairs, labels, pair_ids))
     if args.train_limit is not None and args.train_limit < len(labels):
         # Same subset for every seed and every call, so test runs stay comparable.
         keep = np.sort(np.random.default_rng(BASE_SEED).choice(len(labels), args.train_limit, replace=False))
         print(f"Training on {args.train_limit} of {len(labels)} training rows (--train-limit)")
-        pairs, labels = pairs[keep], labels[keep]
+        instance_ids, pairs, labels = instance_ids[keep], pairs[keep], labels[keep]
         if pair_ids is not None:
             pair_ids = pair_ids[keep]
     val_path = project_dir / "data/val.csv"
@@ -195,24 +200,25 @@ def main():
             print(f"\n=== Run {index}/{len(seed_list)} with seed {seed} ===")
         config = TrainingConfig(model=args.model, epochs=args.epochs, batch_size=args.batch_size,
                                 learning_rate=args.learning_rate, max_length=args.max_length,
-                                gradient_accumulation_steps=args.gradient_accumulation_steps,
                                 weight_decay=args.weight_decay, seed=seed,
                                 precision=args.precision, patience=args.patience,
                                 deterministic=args.deterministic, train_limit=args.train_limit,
-                                warmup_ratio=args.warmup_ratio, pair_batches=pair_batches,
-                                consistency_weight=args.consistency_weight, consistency_mode=args.consistency_mode,
-                                pair_batch_layout=args.pair_batch_layout or "mixed", decompose=args.decompose)
+                                warmup_ratio=args.warmup_ratio, batch_type=args.batch_type,
+                                annealing_reference_epochs=args.annealing_reference_epochs,
+                                annealing_weight=args.annealing_weight, annealing_type=args.annealing_type,
+                                annealing_warmup_ratio=args.annealing_warmup_ratio,
+                                loss_function=args.loss_function, decompose=args.decompose)
         trials = []
         if args.tune_trials:
             best_params, trials = tune_hyperparameters(
                 pairs, labels, val_pairs, val_labels, config, args.tune_trials, pair_ids=pair_ids,
-                val_pair_ids=val_pair_ids,
+                val_pair_ids=val_pair_ids, instance_ids=instance_ids,
             )
             config = replace(config, **best_params)
         model, tokenizer, loss_history, best_epoch = train_encoder(
-            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids,
+            pairs, labels, val_pairs, val_labels, config, pair_ids=pair_ids, val_pair_ids=val_pair_ids, instance_ids=instance_ids,
         )
-        print_loss_history(loss_history, args.consistency_weight, args.consistency_mode)
+        print_loss_history(loss_history, args.annealing_weight, args.loss_function)
         best_validation = next(row for row in loss_history if row["epoch"] == best_epoch)
         negative = best_validation["val_per_label"]["NEGATIVE_OTHER"]
         print(f"Validation at epoch {best_epoch:g} | weighted F1 {best_validation['val_f1']:.4f} | "
@@ -220,8 +226,10 @@ def main():
         report = evaluate(model, tokenizer, max_length=config.max_length, batch_size=config.batch_size,
                           decompose=config.decompose)
         # All runs from one call share the first run's ID as group_id.
-        result_id = append_result(report, {**asdict(config), "run_tag": args.run_tag}, loss_history, best_epoch,
-                                  path=results_path, group_id=group_id)
+        settings = {**asdict(config), "annealing_warmup_steps": annealing_warmup_steps(
+            len(labels), config.batch_size, config.annealing_reference_epochs, config.annealing_warmup_ratio),
+            "run_tag": args.run_tag}
+        result_id = append_result(report, settings, loss_history, best_epoch, path=results_path, group_id=group_id)
         group_id = group_id or result_id
         print(f"Saved result {result_id} (group {group_id}, seed {seed}) to {results_path}")
         runs.append({"id": result_id, "seed": seed, "weighted_f1": report.weighted_f1,

@@ -1,7 +1,7 @@
 #!/bin/bash
-# Run one line of a setups file per array task.
-# Submit from the repository root, setting --array to the number of lines in the file:
-#   sbatch --array=1-$(grep -c . habrok/setups_rq1.txt)%6 habrok/run_array.sh habrok/setups_rq1.txt
+# Run one line of a setups file per array task. Empty lines and lines starting with # are skipped.
+# Submit from the repository root, setting --array to the number of setup lines in the file:
+#   sbatch --array=1-$(grep -cv -e '^\s*#' -e '^\s*$' habrok/setups_baselines.txt)%4 habrok/run_array.sh habrok/setups_baselines.txt
 #SBATCH --job-name=dico
 #SBATCH --partition=gpu
 #SBATCH --gpus-per-node=1                 # V100 or A100; use a100:1 to force an A100
@@ -12,7 +12,7 @@
 
 set -euo pipefail
 SETUPS=${1:?usage: sbatch --array=1-N habrok/run_array.sh SETUPS_FILE}
-ARGS=$(grep . "$SETUPS" | sed -n "${SLURM_ARRAY_TASK_ID}p")
+ARGS=$(grep -v -e '^\s*#' -e '^\s*$' "$SETUPS" | sed -n "${SLURM_ARRAY_TASK_ID}p")
 [ -n "$ARGS" ] || { echo "No line $SLURM_ARRAY_TASK_ID in $SETUPS"; exit 1; }
 
 module purge

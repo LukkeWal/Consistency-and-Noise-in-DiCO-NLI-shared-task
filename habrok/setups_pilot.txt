@@ -1,6 +1,10 @@
---model deberta-v3-base --epochs 1 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
---model deberta-v3-base --epochs 2 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
---model modernbert-base --epochs 1 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
---model modernbert-base --epochs 2 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 1
---model bert-base-uncased --epochs 1 --batch-size 8 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 1
---model bert-base-uncased --epochs 2 --batch-size 8 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 1
+# Timing pilot: 1 and 2 epochs per model, baseline settings, no tuning.
+# sbatch --array=1-8 --time=00:30:00 habrok/run_array.sh habrok/setups_pilot.txt
+--model deberta-v3-base --epochs 1 --annealing-weight 0
+--model deberta-v3-base --epochs 2 --annealing-weight 0
+--model modernbert-base --epochs 1 --annealing-weight 0
+--model modernbert-base --epochs 2 --annealing-weight 0
+--model gte-en-mlm-base --epochs 1 --annealing-weight 0
+--model gte-en-mlm-base --epochs 2 --annealing-weight 0
+--model bert-base-uncased --epochs 1 --annealing-weight 0
+--model bert-base-uncased --epochs 2 --annealing-weight 0

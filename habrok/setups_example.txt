@@ -1,8 +1,4 @@
---model deberta-v3-base --epochs 9 --batch-size 16 --seed 42 --num-seeds 5
---model deberta-v3-base --epochs 9 --batch-size 16 --pair-batches mixed --seed 42 --num-seeds 5
---model deberta-v3-base --epochs 9 --batch-size 16 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 5
---model deberta-v3-base --epochs 9 --batch-size 16 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 5
---model bert-base-uncased --epochs 9 --batch-size 8 --seed 42 --num-seeds 5
---model bert-base-uncased --epochs 9 --batch-size 8 --pair-batches mixed --seed 42 --num-seeds 5
---model bert-base-uncased --epochs 9 --batch-size 8 --pair-batches mixed --consistency-weight 1 --seed 42 --num-seeds 5
---model bert-base-uncased --epochs 9 --batch-size 8 --pair-batches mixed --consistency-weight 5 --seed 42 --num-seeds 5
+# Consistency runs from Habrok_run_examples.txt. Replace --annealing-reference-epochs 3 with each
+# model's baseline best epoch (best_epoch in the merged baseline results) before submitting.
+--model bert-base-uncased --tune-trials 100 --epochs 6 --annealing-reference-epochs 3 --annealing-weight 100 --annealing-type linear --annealing-warmup-ratio 0.3 --loss-function jsd --save
+--model deberta-v3-base --tune-trials 100 --epochs 6 --annealing-reference-epochs 3 --annealing-weight 100 --annealing-type gaussian --annealing-warmup-ratio 0.8 --loss-function kld --save

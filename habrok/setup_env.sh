@@ -23,8 +23,10 @@ python PreProcessing.py                          # creates data/train.csv, val.c
 export HF_HOME="/scratch/$USER/hf_cache"
 python - <<'PY'
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
-for name in ["microsoft/deberta-v3-base", "answerdotai/ModernBERT-base", "google-bert/bert-base-uncased"]:
-    AutoTokenizer.from_pretrained(name)
-    AutoModelForSequenceClassification.from_pretrained(name, num_labels=4)
+for name in ["microsoft/deberta-v3-base", "answerdotai/ModernBERT-base", "google-bert/bert-base-uncased",
+             "Alibaba-NLP/gte-en-mlm-base"]:
+    remote = name.startswith("Alibaba-NLP/")      # gte needs its custom model code cached as well
+    AutoTokenizer.from_pretrained(name, trust_remote_code=remote)
+    AutoModelForSequenceClassification.from_pretrained(name, num_labels=4, trust_remote_code=remote)
 PY
 mkdir -p logs/slurm runs

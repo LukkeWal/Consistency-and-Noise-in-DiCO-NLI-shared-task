@@ -29,14 +29,20 @@ REVERSE_LABEL_IDS = [
                  "FORWARD_ENTAILMENT": "BACKWARD_ENTAILMENT"}.get(label, label)]
     for label in LABELS
 ]
-PAIR_BATCH_LAYOUTS = ("mixed", "grouped")
+LOSS_FUNCTIONS = ("jsd", "kld")
+BATCH_TYPES = ("random", "stratified")
 
 
-def pair_jsd(logits, positions):
-    """Jensen-Shannon divergence for each (row, reversed row) pair in `positions`."""
+def pair_divergence(logits, positions, loss_function="jsd"):
+    """Align the reversed labels and compare distributions in float32."""
     log_probs = logits.float().log_softmax(dim=-1)
     first = log_probs[positions[:, 0]]
     reversed_second = log_probs[positions[:, 1]][:, REVERSE_LABEL_IDS]
+    if loss_function == "kld":
+        # Equation (2): KL(original || aligned reverse), with gradients through both.
+        return (first.exp() * (first - reversed_second)).sum(dim=-1)
+    if loss_function != "jsd":
+        raise ValueError(f"Unknown loss function: {loss_function}")
     midpoint = torch.logaddexp(first, reversed_second) - math.log(2)
     return (first.exp() * (first - midpoint)
             + reversed_second.exp() * (reversed_second - midpoint)).sum(dim=-1) / 2
@@ -61,7 +67,7 @@ def validation_metrics(prediction, pair_positions=(), decompose=False):
         metrics[f"{label}_recall"] = float(recall[index])
         metrics[f"{label}_f1"] = float(f1[index])
     if len(pair_positions):
-        metrics["jsd"] = float(pair_jsd(torch.as_tensor(logits), torch.as_tensor(pair_positions)).mean())
+        metrics["jsd"] = float(pair_divergence(torch.as_tensor(logits), torch.as_tensor(pair_positions)).mean())
     return metrics
 
 
@@ -73,17 +79,23 @@ class TrainingProgress(ProgressCallback):
 
 
 class PruningCallback(TrainerCallback):
-    """Report validation loss to Optuna after each epoch and keep the validation JSD."""
+    """Report the best validation loss so far and retain per-epoch metrics."""
 
     def __init__(self, trial):
         self.trial = trial
         self.val_jsd = {}
+        self.val_loss = {}
+        self.best_val_loss = float("inf")
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
         if "eval_jsd" in metrics:
             self.val_jsd[round(state.epoch)] = metrics["eval_jsd"]
             self.trial.set_user_attr("val_jsd", dict(self.val_jsd))
-        self.trial.report(metrics["eval_loss"], step=round(state.epoch))
+        epoch = round(state.epoch)
+        self.val_loss[epoch] = metrics["eval_loss"]
+        self.trial.set_user_attr("val_loss", dict(self.val_loss))
+        self.best_val_loss = min(self.best_val_loss, metrics["eval_loss"])
+        self.trial.report(self.best_val_loss, step=epoch)
         if self.trial.should_prune():
             from optuna import TrialPruned
 
@@ -97,7 +109,6 @@ class TrainingConfig:
     batch_size: int = 16
     learning_rate: float = 2e-5
     max_length: int = 128
-    gradient_accumulation_steps: int = 1
     weight_decay: float = 0.0
     seed: int = 42
     precision: str = "float32"
@@ -105,21 +116,40 @@ class TrainingConfig:
     deterministic: bool = False
     train_limit: int | None = None  # Only used for quick tests; None means the full training set.
     warmup_ratio: float = 0.0  # Fraction of training steps used to ramp the learning rate up from 0.
-    pair_batches: bool = False
-    consistency_weight: float = 0.0
-    consistency_mode: str = "cumulative"
-    pair_batch_layout: str = "mixed"
+    batch_type: str = "stratified"
+    annealing_reference_epochs: float = 3
+    annealing_weight: float = 100.0
+    annealing_type: str = "linear"
+    annealing_warmup_ratio: float = 1.0
+    loss_function: str = "jsd"
     decompose: bool = False
 
 
+def annealing_warmup_steps(num_examples, batch_size, reference_epochs, warmup_ratio):
+    """Calculate the ramp duration using retained original examples."""
+    return math.ceil(warmup_ratio * reference_epochs * math.ceil(num_examples / batch_size))
+
+
+def annealing_weight(step, warmup_steps, maximum, schedule):
+    """Return the consistency weight at a zero-based optimizer step."""
+    if warmup_steps == 0:
+        return maximum
+    progress = min(step / warmup_steps, 1.0)
+    if schedule == "linear":
+        return maximum * progress
+    if schedule == "gaussian":
+        return maximum * math.exp(-5 * (1 - progress) ** 2)
+    raise ValueError(f"Unknown annealing type: {schedule}")
+
+
 class PairDataset(torch.utils.data.Dataset):
-    def __init__(self, pairs, labels, tokenizer, max_length, pair_groups=None):
+    def __init__(self, pairs, labels, tokenizer, max_length, generate_reverse=False):
         if labels is None or len(pairs) == 0 or len(pairs) != len(labels):
             raise ValueError("Training requires nonempty text pairs and one label per pair")
         if any(not isinstance(label, (int, np.integer)) or not 0 <= label < len(LABELS) for label in labels):
             raise ValueError("Training labels must be integer IDs from DataHandler")
         self.pairs, self.labels, self.tokenizer, self.max_length = pairs, labels, tokenizer, max_length
-        self.pair_groups = pair_groups
+        self.generate_reverse = generate_reverse
 
     def __len__(self):
         return len(self.labels)
@@ -128,8 +158,10 @@ class PairDataset(torch.utils.data.Dataset):
         first, second = self.pairs[index]
         tokens = self.tokenizer(str(first), str(second), truncation=True, max_length=self.max_length)
         tokens["labels"] = int(self.labels[index])
-        if self.pair_groups is not None:
-            tokens["pair_group"] = self.pair_groups[index]
+        if self.generate_reverse:
+            reverse = self.tokenizer(str(second), str(first), truncation=True, max_length=self.max_length)
+            reverse["labels"] = REVERSE_LABEL_IDS[int(self.labels[index])]
+            tokens["reverse_example"] = reverse
         return tokens
 
 
@@ -160,9 +192,48 @@ class DecomposedDataset(PairDataset):
         forward = self.tokenizer(str(second), str(first), truncation=True, max_length=self.max_length)
         reverse = self.tokenizer(str(first), str(second), truncation=True, max_length=self.max_length)
         item = {"first": forward, "second": reverse, "labels": int(self.labels[index])}
-        if self.pair_groups is not None:
-            item["pair_group"] = self.pair_groups[index]
+        if self.generate_reverse:
+            item["reverse_example"] = {"first": reverse, "second": forward,
+                                       "labels": REVERSE_LABEL_IDS[int(self.labels[index])]}
         return item
+
+
+def original_training_indices(pairs, instance_ids=None, pair_ids=None):
+    """Keep original rows, including unpaired examples, in source order."""
+    if instance_ids is not None and len(instance_ids) != len(pairs):
+        raise ValueError("Training requires one instance ID per row")
+    if pair_ids is not None and len(pair_ids) != len(pairs):
+        raise ValueError("Training requires one pair ID per row")
+    reverse = set()
+    if instance_ids is not None:
+        reverse.update(i for i, identifier in enumerate(instance_ids)
+                       if str(identifier).endswith(("__flipped", "__reverse_negative")))
+    # For untagged inputs, identify disjoint reversed rows by source pair ID.
+    if pair_ids is not None:
+        matched, _, groups = find_reverse_pairs(pairs, pair_ids, instance_ids)
+        for left, right in matched:
+            if left not in reverse and right not in reverse:
+                reverse.add(right if groups[right][1] else left)
+    return [i for i in range(len(pairs)) if i not in reverse]
+
+
+class GeneratedReverseCollator:
+    """Expand each training example into its two directions before padding."""
+    def __init__(self, collator):
+        self.collator = collator
+
+    def __call__(self, examples):
+        if "reverse_example" not in examples[0]:
+            return self.collator(examples)
+        originals, reverses = [], []
+        for example in examples:
+            example = dict(example)
+            reverses.append(example.pop("reverse_example"))
+            originals.append(example)
+        count = len(originals)
+        batch = self.collator(originals + reverses)
+        batch["pair_positions"] = torch.tensor([(i, i + count) for i in range(count)], dtype=torch.long)
+        return batch
 
 
 class DecomposedCollator:
@@ -175,43 +246,35 @@ class DecomposedCollator:
         batch = {f"first_{key}": value for key, value in first.items()}
         batch.update({f"second_{key}": value for key, value in second.items()})
         batch["labels"] = torch.tensor([example["labels"] for example in examples])
-        if "pair_group" in examples[0]:
-            positions, matched = {}, []
-            for index, example in enumerate(examples):
-                group = example["pair_group"]
-                if group >= 0:
-                    if group in positions:
-                        matched.append((positions.pop(group), index))
-                    else:
-                        positions[group] = index
-            batch["pair_positions"] = torch.tensor(matched, dtype=torch.long).reshape(-1, 2)
         return batch
 
 
-def find_reverse_pairs(pairs, pair_ids):
+def find_reverse_pairs(pairs, pair_ids, instance_ids=None):
     """Match disjoint reversals within each source pair."""
     pending = defaultdict(deque)
-    matched, pair_groups = [], [-1] * len(pairs)
+    matched, pair_groups = [], [(-1, False)] * len(pairs)
     for index, (pair_id, (first, second)) in enumerate(zip(pair_ids, pairs)):
         candidates = pending[pair_id, second, first]
         if candidates:
             partner = candidates.popleft()
-            pair_groups[partner] = pair_groups[index] = len(matched)
+            # Fall back to source order when the dataset has no orientation tags.
+            original, reverse = partner, index
+            if instance_ids is not None and instance_ids[partner].endswith(("__flipped", "__reverse_negative")):
+                original, reverse = index, partner
+            pair_groups[original] = (len(matched), False)
+            pair_groups[reverse] = (len(matched), True)
             matched.append([partner, index])
         else:
             pending[pair_id, first, second].append(index)
-    singles = [index for index, group in enumerate(pair_groups) if group == -1]
+    singles = [index for index, (group, _) in enumerate(pair_groups) if group == -1]
     return matched, singles, pair_groups
 
 
-class ReversePairBatchSampler:
-    """Shuffle complete pairs and single examples while keeping partners together."""
+class StratifiedBatchSampler:
+    """Shuffle examples and spread each label across batches."""
 
-    def __init__(self, pairs, singles, batch_size, seed, layout="mixed"):
-        self.pairs, self.singles = pairs, singles
-        self.batch_size, self.seed = batch_size, seed
-        self.layout = layout
-        self.drop_last = False
+    def __init__(self, labels, batch_size, seed):
+        self.labels, self.batch_size, self.seed = labels, batch_size, seed
         self.epoch = 0
 
     def set_epoch(self, epoch):
@@ -219,108 +282,80 @@ class ReversePairBatchSampler:
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed + self.epoch)
-        pairs = [self.pairs[index] for index in rng.permutation(len(self.pairs))]
-        singles = [self.singles[index] for index in rng.permutation(len(self.singles))]
-        batches = self.mixed_batches(pairs, singles) if self.layout == "mixed" else self.grouped_batches(pairs, singles)
+        batches = [[] for _ in range(len(self))]
+        indices = list(rng.permutation(len(self.labels)))
+        indices.sort(key=lambda index: self.labels[index])
+        for position, index in enumerate(indices):
+            batches[position % len(batches)].append(int(index))
         for index in rng.permutation(len(batches)):
+            rng.shuffle(batches[index])
             yield batches[index]
 
-    def mixed_batches(self, pairs, singles):
-        batches = [[] for _ in range(len(self))]
-        for index, pair in enumerate(pairs):
-            batches[index % len(batches)].extend(pair)
-        # Spread single rows across batches before adding a second row to any batch.
-        available = (batch for _ in range(self.batch_size) for batch in batches if len(batch) < self.batch_size)
-        for row, batch in zip(singles, available):
-            batch.append(row)
-        return batches
-
-    def grouped_batches(self, pairs, singles):
-        pairs_per_batch = self.batch_size // 2
-        batches = []
-        for start in range(0, len(pairs), pairs_per_batch):
-            batch = [index for pair in pairs[start:start + pairs_per_batch] for index in pair]
-            vacancies = self.batch_size - len(batch)
-            batch.extend(singles[:vacancies])
-            del singles[:vacancies]
-            batches.append(batch)
-        batches.extend(singles[start:start + self.batch_size] for start in range(0, len(singles), self.batch_size))
-        return batches
-
     def __len__(self):
-        pair_batches = math.ceil(len(self.pairs) / (self.batch_size // 2))
-        if self.layout == "mixed":
-            examples = 2 * len(self.pairs) + len(self.singles)
-            return max(pair_batches, math.ceil(examples / self.batch_size))
-        vacancies = pair_batches * self.batch_size - 2 * len(self.pairs)
-        return pair_batches + math.ceil(max(0, len(self.singles) - vacancies) / self.batch_size)
+        return math.ceil(len(self.labels) / self.batch_size)
 
 
 class ConsistencyTrainer(Trainer):
-    def __init__(self, *, batch_sampler, consistency_weight, consistency_mode="cumulative", **kwargs):
+    def __init__(self, *, batch_sampler, annealing_weight, annealing_type, annealing_steps,
+                 loss_function="jsd", **kwargs):
         super().__init__(**kwargs)
         self.batch_sampler = batch_sampler
-        self.consistency_weight = consistency_weight
-        self.consistency_mode = consistency_mode
+        self.annealing_weight = annealing_weight
+        self.annealing_type = annealing_type
+        self.annealing_steps = annealing_steps
+        self.loss_function = loss_function
         self.model_accepts_loss_kwargs = False
         self.reset_loss_totals()
 
     def reset_loss_totals(self):
         """Clear the training totals collected since the last log."""
         self.batch_count = self.pair_count = 0
-        self.ce_total = self.jsd_total = self.weighted_jsd_total = 0.0
+        self.ce_total = self.divergence_total = self.weighted_divergence_total = 0.0
+        self.annealing_weight_total = 0.0
 
     def log(self, logs, *args, **kwargs):
         # The Trainer only knows the total loss; add its two parts to the same log entry.
         if "loss" in logs and self.batch_count:
             logs = {**logs, "ce": float(self.ce_total) / self.batch_count,
-                    "weighted_jsd": float(self.weighted_jsd_total) / self.batch_count}
+                    "annealing_weight": self.annealing_weight_total / self.batch_count,
+                    f"weighted_{self.loss_function}": float(self.weighted_divergence_total) / self.batch_count}
             if self.pair_count:
-                logs["jsd"] = float(self.jsd_total) / self.pair_count
+                logs[self.loss_function] = float(self.divergence_total) / self.pair_count
             self.reset_loss_totals()
         super().log(logs, *args, **kwargs)
 
     def get_train_dataloader(self):
+        if self.batch_sampler is None:
+            return Trainer.get_train_dataloader(self)
         return self.accelerator.prepare(torch.utils.data.DataLoader(
-            self.train_dataset, batch_sampler=self.batch_sampler, collate_fn=self.collate_pairs,
+            self.train_dataset, batch_sampler=self.batch_sampler, collate_fn=self.data_collator,
             pin_memory=self.args.dataloader_pin_memory,
         ))
-
-    def collate_pairs(self, examples):
-        positions = {}
-        pair_positions = []
-        for index, example in enumerate(examples):
-            group = example.pop("pair_group")
-            if group >= 0:
-                if group in positions:
-                    pair_positions.append((positions.pop(group), index))
-                else:
-                    positions[group] = index
-        batch = self.data_collator(examples)
-        batch["pair_positions"] = torch.tensor(pair_positions, dtype=torch.long).reshape(-1, 2)
-        return batch
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         positions = inputs.pop("pair_positions", None)
         cross_entropy, outputs = super().compute_loss(model, inputs, return_outputs=True)
-        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
-        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
-        if positions is not None and positions.numel():
-            # Measured at weight 0 too, but only a positive weight adds it to the loss.
-            divergence = pair_jsd(outputs.logits, positions)
-            if self.consistency_weight:
-                weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = loss + weighted_jsd
-                weighted_jsd = weighted_jsd.detach()
-        if model.training:
-            self.batch_count += 1
-            self.ce_total += cross_entropy.detach()
-            self.weighted_jsd_total += weighted_jsd
-            if divergence is not None:
-                self.pair_count += len(divergence)
-                self.jsd_total += divergence.detach().sum()
-        # The Trainer expects the loss alone (or with the outputs); JSD is reported through log().
+        loss = self.batch_loss(cross_entropy, outputs.logits, positions) if model.training else cross_entropy
         return (loss, outputs) if return_outputs else loss
+
+    def batch_loss(self, cross_entropy, logits, positions):
+        """Combine row-mean CE and aligned pair divergences during training."""
+        weight = annealing_weight(self.state.global_step, self.annealing_steps,
+                                  self.annealing_weight, self.annealing_type)
+        self.annealing_weight_total += weight
+
+        if positions is None or len(positions) * 2 != len(logits):
+            raise ValueError("Every training example must have a generated reverse")
+        pairs = len(positions)
+        cross_entropy = 2 * cross_entropy
+        divergence = pair_divergence(logits, positions, self.loss_function)
+        weighted_divergence = weight * divergence.mean()
+        self.pair_count += pairs
+        self.divergence_total += divergence.detach().sum()
+        self.weighted_divergence_total += weighted_divergence.detach()
+        self.batch_count += 1
+        self.ce_total += cross_entropy.detach()
+        return cross_entropy + weighted_divergence
 
 
 class DecomposedTrainer(ConsistencyTrainer):
@@ -343,27 +378,13 @@ class DecomposedTrainer(ConsistencyTrainer):
         cross_entropy = (torch.nn.functional.cross_entropy(first_logits, targets[:, 0])
                          + torch.nn.functional.cross_entropy(second_logits, targets[:, 1])) / 2
         logits = decomposed_log_probs(first_logits, second_logits)
-        ce_factor = 1 - self.consistency_weight if model.training and self.consistency_mode == "percentage" else 1.0
-        loss, weighted_jsd, divergence = ce_factor * cross_entropy, 0.0, None
-        if positions is not None and positions.numel():
-            divergence = pair_jsd(logits, positions)
-            if self.consistency_weight:
-                weighted_jsd = self.consistency_weight * divergence.mean()
-                loss = loss + weighted_jsd
-                weighted_jsd = weighted_jsd.detach()
-        if model.training:
-            self.batch_count += 1
-            self.ce_total += cross_entropy.detach()
-            self.weighted_jsd_total += weighted_jsd
-            if divergence is not None:
-                self.pair_count += len(divergence)
-                self.jsd_total += divergence.detach().sum()
+        loss = self.batch_loss(cross_entropy, logits, positions) if model.training else cross_entropy
         outputs = SequenceClassifierOutput(loss=loss, logits=logits)
         return (loss, outputs) if return_outputs else loss
 
 
 def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, *, trial=None, pair_ids=None,
-                  val_pair_ids=None):
+                  val_pair_ids=None, instance_ids=None):
     """Return the best model, tokenizer, loss history and best epoch.
 
     With `val_pair_ids`, the loss history also holds the JSD of the validation reverse pairs.
@@ -373,7 +394,6 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     if (config.epochs <= 0 or
         config.batch_size < 1 or
         config.max_length < 2 or
-        config.gradient_accumulation_steps < 1 or
         config.learning_rate <= 0 or
         config.weight_decay < 0 or
         not 0 <= config.warmup_ratio < 1
@@ -388,23 +408,23 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
     # Validate before loading large model weights.
     if labels is None or len(pairs) == 0 or len(pairs) != len(labels):
         raise ValueError("Training requires nonempty text pairs and one label per pair")
-    if not math.isfinite(config.consistency_weight) or config.consistency_weight < 0:
-        raise ValueError("consistency_weight must be finite and nonnegative")
-    if config.consistency_mode not in {"cumulative", "percentage"}:
-        raise ValueError("consistency_mode must be cumulative or percentage")
-    if config.consistency_mode == "percentage" and config.consistency_weight > 1:
-        raise ValueError("percentage consistency_weight must be between 0 and 1")
-    if config.consistency_weight and not config.pair_batches:
-        raise ValueError("Consistency loss requires pair_batches")
-    pair_groups = None
-    if config.pair_batches:
-        if config.pair_batch_layout not in PAIR_BATCH_LAYOUTS:
-            raise ValueError(f"Unknown pair batch layout: {config.pair_batch_layout}")
-        if config.batch_size < 2 or pair_ids is None or len(pair_ids) != len(pairs):
-            raise ValueError("Pair-aware batching requires batch size >= 2 and a pair ID for every training row")
-        reverse_pairs, singles, pair_groups = find_reverse_pairs(pairs, pair_ids)
-        if not reverse_pairs and config.consistency_weight:
-            raise ValueError("Consistency loss requires at least one reverse pair in the training data")
+    if not math.isfinite(config.annealing_weight) or config.annealing_weight < 0:
+        raise ValueError("annealing_weight must be finite and nonnegative")
+    if not math.isfinite(config.annealing_reference_epochs) or config.annealing_reference_epochs <= 0:
+        raise ValueError("annealing_reference_epochs must be finite and positive")
+    if not math.isfinite(config.annealing_warmup_ratio) or not 0 <= config.annealing_warmup_ratio <= 1:
+        raise ValueError("annealing_warmup_ratio must be between 0 and 1")
+    if config.annealing_type not in ("linear", "gaussian"):
+        raise ValueError("Unknown annealing type")
+    if config.loss_function not in LOSS_FUNCTIONS:
+        raise ValueError(f"Unknown loss function: {config.loss_function}")
+    if config.batch_type not in BATCH_TYPES:
+        raise ValueError(f"Unknown batch type: {config.batch_type}")
+    keep = original_training_indices(pairs, instance_ids, pair_ids)
+    pairs = [pairs[i] for i in keep]
+    labels = [labels[i] for i in keep]
+    if not pairs:
+        raise ValueError("Training requires at least one original row")
     if config.deterministic:
         enable_full_determinism(config.seed)
     else:
@@ -423,7 +443,7 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         model.resize_token_embeddings(len(tokenizer))
     model.config.pad_token_id = tokenizer.pad_token_id
     dataset_class = DecomposedDataset if config.decompose else PairDataset
-    dataset = dataset_class(pairs, labels, tokenizer, config.max_length, pair_groups)
+    dataset = dataset_class(pairs, labels, tokenizer, config.max_length, generate_reverse=True)
     val_dataset = dataset_class(val_pairs, val_labels, tokenizer, config.max_length)
     val_reverse_pairs = [] if val_pair_ids is None else find_reverse_pairs(val_pairs, val_pair_ids)[0]
     # Checkpoints are temporary; the best weights are loaded before cleanup.
@@ -431,31 +451,31 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         arguments = TrainingArguments(
             output_dir=temporary_dir, num_train_epochs=config.epochs,
             per_device_train_batch_size=config.batch_size,
-            gradient_accumulation_steps=config.gradient_accumulation_steps,
+            gradient_accumulation_steps=1,
             learning_rate=config.learning_rate, weight_decay=config.weight_decay,
             warmup_ratio=config.warmup_ratio, seed=config.seed, data_seed=config.seed, full_determinism=config.deterministic,
             fp16=config.precision == "float16", bf16=config.precision == "bfloat16",
             save_strategy="epoch", save_total_limit=2, report_to="none", logging_strategy="epoch",
             eval_strategy="epoch", per_device_eval_batch_size=config.batch_size,
             load_best_model_at_end=True, metric_for_best_model="eval_f1", greater_is_better=True,
-            remove_unused_columns=not config.decompose,
+            remove_unused_columns=False,
         )
         trainer_options = dict(model=model, args=arguments, train_dataset=dataset, eval_dataset=val_dataset,
-                               data_collator=DecomposedCollator(tokenizer) if config.decompose else DataCollatorWithPadding(tokenizer), processing_class=tokenizer,
+                               data_collator=GeneratedReverseCollator(DecomposedCollator(tokenizer) if config.decompose else DataCollatorWithPadding(tokenizer)), processing_class=tokenizer,
                                compute_metrics=partial(validation_metrics, pair_positions=val_reverse_pairs, decompose=config.decompose))
         batch_sampler = None
-        if config.pair_batches:
-            batch_sampler = ReversePairBatchSampler(
-                reverse_pairs, singles, config.batch_size, config.seed, config.pair_batch_layout,
-            )
-        if config.decompose:
-            trainer = DecomposedTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                        consistency_mode=config.consistency_mode, **trainer_options)
-        elif config.pair_batches:
-            trainer = ConsistencyTrainer(batch_sampler=batch_sampler, consistency_weight=config.consistency_weight,
-                                         consistency_mode=config.consistency_mode, **trainer_options)
-        else:
-            trainer = Trainer(**trainer_options)
+        if config.batch_type == "stratified":
+            batch_sampler = StratifiedBatchSampler(labels, config.batch_size, config.seed)
+        trainer_class = DecomposedTrainer if config.decompose else ConsistencyTrainer
+        steps = annealing_warmup_steps(len(dataset), config.batch_size, config.annealing_reference_epochs,
+                                      config.annealing_warmup_ratio)
+        if arguments.world_size != 1 or arguments.n_gpu > 1:
+            raise ValueError("Annealing currently supports only single-device training")
+        if trial is not None:
+            trial.set_user_attr("annealing_warmup_steps", steps)
+        trainer = trainer_class(batch_sampler=batch_sampler, annealing_weight=config.annealing_weight,
+                                annealing_type=config.annealing_type, annealing_steps=steps,
+                                loss_function=config.loss_function, **trainer_options)
         trainer.remove_callback(ProgressCallback)
         trainer.remove_callback(PrinterCallback)
         trainer.add_callback(TrainingProgress())
@@ -485,10 +505,11 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
             }
             # train_ce is unweighted; validation loss is always cross-entropy.
             loss_history.append({"epoch": train_log["epoch"], "train_loss": train_log["loss"],
+                                 "annealing_weight": train_log["annealing_weight"],
                                  "train_ce": train_log.get("ce", train_log["loss"]),
-                                 "train_weighted_ce": train_log.get("ce", train_log["loss"]) * (1 - config.consistency_weight if config.consistency_mode == "percentage" else 1),
-                                 "train_jsd": train_log.get("jsd"),
-                                 "train_weighted_jsd": train_log.get("weighted_jsd", 0.0),
+                                 "train_weighted_ce": train_log.get("ce", train_log["loss"]),
+                                 f"train_{config.loss_function}": train_log.get(config.loss_function),
+                                 f"train_weighted_{config.loss_function}": train_log.get(f"weighted_{config.loss_function}", 0.0),
                                  "val_loss": eval_log["eval_loss"], "val_jsd": eval_log.get("eval_jsd"),
                                  "val_f1": eval_log["eval_f1"], "val_per_label": per_label})
     return trainer.model, tokenizer, loss_history, best_epoch
