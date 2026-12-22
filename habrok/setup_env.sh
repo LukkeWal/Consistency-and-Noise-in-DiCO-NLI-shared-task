@@ -26,7 +26,9 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 for name in ["microsoft/deberta-v3-base", "answerdotai/ModernBERT-base", "google-bert/bert-base-uncased",
              "Alibaba-NLP/gte-en-mlm-base"]:
     remote = name.startswith("Alibaba-NLP/")      # gte needs its custom model code cached as well
-    AutoTokenizer.from_pretrained(name, trust_remote_code=remote)
-    AutoModelForSequenceClassification.from_pretrained(name, num_labels=4, trust_remote_code=remote)
+    revision = "5d8e84a2f6d9b819fd50fca613fae4f6ffcafa07" if remote else None  # see MODEL_REVISIONS
+    AutoTokenizer.from_pretrained(name, revision=revision, trust_remote_code=remote)
+    AutoModelForSequenceClassification.from_pretrained(name, revision=revision, num_labels=4,
+                                                       trust_remote_code=remote)
 PY
 mkdir -p logs/slurm runs

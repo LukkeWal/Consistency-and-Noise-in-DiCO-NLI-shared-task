@@ -24,6 +24,9 @@ MODEL_IDS = {
     "gte-en-mlm-base": "Alibaba-NLP/gte-en-mlm-base",
     "bert-base-uncased": "google-bert/bert-base-uncased",
 }
+# On 21 Nov 2026 gte switched its config to native Transformers 5 support (model_type "gte"), which
+# Transformers 4.x cannot load. Pin the last revision that still uses the remote code.
+MODEL_REVISIONS = {"gte-en-mlm-base": "5d8e84a2f6d9b819fd50fca613fae4f6ffcafa07"}
 REVERSE_LABEL_IDS = [
     LABEL_TO_ID[{"BACKWARD_ENTAILMENT": "FORWARD_ENTAILMENT",
                  "FORWARD_ENTAILMENT": "BACKWARD_ENTAILMENT"}.get(label, label)]
@@ -431,9 +434,10 @@ def train_encoder(pairs, labels, val_pairs, val_labels, config: TrainingConfig, 
         set_seed(config.seed)
     model_id = MODEL_IDS[config.model]
     trust_remote_code = config.model == "gte-en-mlm-base"
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+    revision = MODEL_REVISIONS.get(config.model)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=trust_remote_code)
     model = AutoModelForSequenceClassification.from_pretrained(
-        model_id, num_labels=2 if config.decompose else len(LABELS),
+        model_id, revision=revision, num_labels=2 if config.decompose else len(LABELS),
         id2label={0: "NO", 1: "YES"} if config.decompose else dict(enumerate(LABELS)),
         label2id={"NO": 0, "YES": 1} if config.decompose else LABEL_TO_ID,
         problem_type="single_label_classification", trust_remote_code=trust_remote_code,
