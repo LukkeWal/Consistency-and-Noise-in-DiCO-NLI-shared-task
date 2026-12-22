@@ -89,7 +89,8 @@ def print_report(report):
 # Columns added after the first results were recorded; older rows keep these blank.
 LATER_COLUMNS = {"patience", "best_epoch", "deterministic", "group_id", "train_limit", "loss_function",
                  "warmup_ratio", "pair_batches", "consistency_weight", "consistency_mode", "consistency_schedule", "pair_batch_layout", "decompose", "batch_type", "annealment_weight", "annealing_reference_epochs", "annealing_weight",
-                 "annealing_type", "annealing_warmup_ratio", "annealing_warmup_steps"}
+                 "annealing_type", "annealing_warmup_ratio", "annealing_warmup_steps",
+                 "run_tag"}
 
 
 def append_result(report, settings, loss_history, best_epoch, path=RESULTS, group_id=None):

@@ -118,3 +118,29 @@ python Main.py --model bert-base-uncased --decompose --batch-type random --annea
 ```
 
 Decomposition also works with stratified batching, consistency loss, Hyperband, and saved-model evaluation. For the consistency loss, the two binary probabilities are combined into a four-label distribution by multiplying the directional probabilities. With dropout during training, repeated predictions for reverse pairs can differ, so the penalty can encourage stability across those passes. At inference, reversed predictions are symmetric, but the official soft consistency score does not count negative/other predictions as consistent. Decomposition evaluates both binary directions for each generated input order.
+
+
+## Running on Habrok
+Run every command from the repository root, because the scripts use relative paths.
+1. Ssh into Habrok and set up git access (token or SSH key).
+2. Clone the repo on /scratch:
+    - `cd /scratch/$USER`
+    - `git clone git@github.com:LukkeWal/Consistency-and-Noise-in-DiCO-NLI-shared-task.git`
+    - `cd Consistency-and-Noise-in-DiCO-NLI-shared-task`
+3. Run the setup once (venv, organizers' scorer in `SemEval_source/`, preprocessing, model downloads):
+    - `bash habrok/setup_env.sh`
+4. Each line of a `habrok/setups_*.txt` file is one array task (the `Main.py` arguments). Lines starting with `#` are skipped.
+    - `setups_pilot.txt`: 1 and 2 epochs per model, to measure time and memory.
+    - `setups_baselines.txt`: the four baselines (Hyperband, 100 trials, 6 epochs, no consistency loss).
+    - `setups_example.txt`: consistency runs; set `--annealing-reference-epochs` to each model's baseline best epoch first.
+5. Run the pilot:
+    - `sbatch --array=1-8 --time=00:30:00 habrok/run_array.sh habrok/setups_pilot.txt`
+6. Wait until done (check with `squeue --me`).
+7. Get `jobinfo <jobid>_<n>` for n = 1 to 8: wall time and maximum memory.
+8. Final run:
+    - `sbatch --array=1-<N>%<NUM_GPUS> --time=<T> --mem=<M> habrok/run_array.sh habrok/setups_baselines.txt`
+    - `<N>`: number of setup lines, `grep -cv -e '^\s*#' -e '^\s*$' habrok/setups_baselines.txt`.
+    - `<NUM_GPUS>`: maximum number of tasks (GPUs) at once. Affects fair-share priority on Habrok.
+    - `<T>`/`<M>`: calculate from the pilot's jobinfo results.
+9. Each task writes to its own `runs/<setups name>_<job>_<task>/`. Merge them:
+    - `python merge_results.py runs/setups_baselines_*/results.csv --output results_baselines.csv`

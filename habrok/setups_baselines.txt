@@ -1,0 +1,6 @@
+# Baselines from Habrok_run_examples.txt: Hyperband tuning (100 trials, up to 6 epochs), no consistency loss.
+# sbatch --array=1-4 --time=<T> --mem=<M> habrok/run_array.sh habrok/setups_baselines.txt
+--model deberta-v3-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+--model modernbert-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+--model gte-en-mlm-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+--model bert-base-uncased --tune-trials 100 --epochs 6 --annealing-weight 0 --save
