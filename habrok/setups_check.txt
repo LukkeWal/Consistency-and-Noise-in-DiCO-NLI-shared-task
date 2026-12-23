@@ -1,0 +1,4 @@
+# GPU check of the past target (2 epochs, DeBERTa, both losses). Run before B and C:
+# sbatch --array=1-2 --time=00:20:00 --mem=16G habrok/run_array.sh habrok/setups_check.txt
+--model deberta-v3-base --epochs 2 --batch-size 8 --annealing-weight 100 --annealing-reference-epochs 4 --annealing-warmup-ratio 0.5 --loss-function jsd --consistency-target past
+--model deberta-v3-base --epochs 2 --batch-size 8 --annealing-weight 100 --annealing-reference-epochs 4 --annealing-warmup-ratio 0.5 --loss-function kld --consistency-target past
