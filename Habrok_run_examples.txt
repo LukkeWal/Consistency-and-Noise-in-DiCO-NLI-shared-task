@@ -1,0 +1,15 @@
+Baselines:
+
+python Main.py --model deberta-v3-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+python Main.py --model modernbert-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+python Main.py --model gte-en-mlm-base --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+python Main.py --model bert-base-uncased --tune-trials 100 --epochs 6 --annealing-weight 0 --save
+
+Examples:
+The commands below use E=3 as an example, this should be replaced by the baseline best epoch for each model.
+
+Linear, JSD, ratio 0.3:
+python Main.py --model bert-base-uncased --tune-trials 100 --epochs 6 --annealing-reference-epochs 3 --annealing-weight 100 --annealing-type linear --annealing-warmup-ratio 0.3 --loss-function jsd --save
+
+Gaussian, KLD, ratio 0.8:
+python Main.py --model deberta-v3-base --tune-trials 100 --epochs 6 --annealing-reference-epochs 3 --annealing-weight 100 --annealing-type gaussian --annealing-warmup-ratio 0.8 --loss-function kld --save
